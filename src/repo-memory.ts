@@ -202,7 +202,8 @@ export class RepoMemory extends DurableObject<Env> {
 
   /**
    * Merges the same memory into active entry `id`: the score rises by one, `source` is added and `text`, when given,
-   * replaces the sentence. Returns why it cannot when the entry is missing or retired.
+   * replaces the sentence. The memory came back, so `last_hit` renews the entry like a use. Returns why it cannot when
+   * the entry is missing or retired.
    */
   merge(id: number, source: Source, text: string | null): Entry | 'missing' | 'retired' {
     const now = Date.now();
@@ -212,8 +213,8 @@ export class RepoMemory extends DurableObject<Env> {
       if (row.status !== 'active') return 'retired';
       const sources = (JSON.parse(row.sources) as Source[]).filter((known) => known.url !== source.url || known.by !== source.by);
       const merged = this.sql.exec<EntryRow>(
-        'UPDATE entries SET score = score + 1, sources = ?, text = ? WHERE id = ? RETURNING *',
-        JSON.stringify([...sources, source].slice(-MAX_SOURCES)), text ?? row.text, id,
+        'UPDATE entries SET score = score + 1, sources = ?, text = ?, last_hit = ? WHERE id = ? RETURNING *',
+        JSON.stringify([...sources, source].slice(-MAX_SOURCES)), text ?? row.text, now, id,
       ).one();
       this.count('merged', row.kind, 1, now);
       return toEntry(merged);

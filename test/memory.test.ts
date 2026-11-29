@@ -118,8 +118,10 @@ describe('/memory entries', () => {
   it('merges the same memory into an active entry, adding the source once and keeping the more precise text', async () => {
     const { id } = await write(DECISION);
     const other = { url: 'https://github.com/manki-review/manki/pull/9#discussion_r2', by: 'owner' };
+    advance(DAY);
+    // A merge renews the entry like a use, so the expiry and the caps count from it.
     expect((await call('merge', { id, source: other, text: 'The caller bounds the retry loop to 3 tries.' })).body.entry)
-      .toMatchObject({ score: 3, text: 'The caller bounds the retry loop to 3 tries.', sources: [SOURCE, other] });
+      .toMatchObject({ score: 3, text: 'The caller bounds the retry loop to 3 tries.', sources: [SOURCE, other], hits: 0, last_hit: new Date(Date.now()).toISOString() });
     expect((await call('merge', { id, source: SOURCE })).body.entry)
       .toMatchObject({ score: 4, text: 'The caller bounds the retry loop to 3 tries.', sources: [other, SOURCE], scope: 'lines', file: 'src/retry.ts' });
     expect(await call('merge', { id: 99, source: SOURCE })).toEqual({ status: 404, body: { error: 'there is no entry 99' } });

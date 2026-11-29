@@ -26,7 +26,7 @@ An entry is a `decision`, which can hide the same finding on the same unchanged 
 | `severity` | `warning` or `note` for a decision, `null` for a fact. A decision on a blocker is refused |
 | `sources` | 1 to 20 sources of `{ url, by }`: the https URL of the thread or comment and the login of who decided |
 | `score` | Starts at 2. A merge adds 1, `/memory/use` moves it by 1, and the entry is removed at 0 |
-| `hits`, `last_hit` | How often the entry was used and when last, `0` and `null` at first |
+| `hits`, `last_hit` | How often the entry was used, and when it was last used or merged, `0` and `null` at first |
 | `created_at` | When it was written |
 | `status`, `retired_at` | `active`, or `retired` with the time it was retired |
 
@@ -39,7 +39,7 @@ Times are ISO 8601 strings.
 
 **`POST /memory/write`** with `{ entry }` stores a new active entry from the fields above that a run sets, and returns `{ entry }` as stored. A field that breaks a rule above gets `400` naming the field. When the kind is then over its cap, the active entries of that kind unused the longest are retired. Logs `memory_write` with the id and kind.
 
-**`POST /memory/merge`** with `{ id, source, text? }` merges the same memory into active entry `id`: the score rises by 1, `source` is added (moved to the end when it is there already, at most 20 kept), and `text`, when given, replaces the sentence. Scope and cited lines never change. Returns `{ entry }`, `404` for no such entry and `409` for a retired one. Logs `memory_merge`.
+**`POST /memory/merge`** with `{ id, source, text? }` merges the same memory into active entry `id`: the score rises by 1, `source` is added (moved to the end when it is there already, at most 20 kept), and `text`, when given, replaces the sentence. `last_hit` is set, so the merge renews the entry for the expiry and the caps like a use. Scope and cited lines never change. Returns `{ entry }`, `404` for no such entry and `409` for a retired one. Logs `memory_merge`.
 
 **`POST /memory/move`** with `{ id, file, start_line?, end_line?, hash?, scope? }` moves active entry `id` to a renamed file. An entry that cites lines needs the new `start_line`, `end_line` and `hash`, and one that cites none takes none. The id, scope, score, hits and sources stay. Returns `{ entry }`, `404` for no such entry, and `409` for a retired entry, an entry without a file, lines that do not match the entry's, or a `scope` other than the entry's own. Logs `memory_move`.
 
