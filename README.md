@@ -34,7 +34,7 @@ and keeps the state of every pull request, so the runs themselves hold almost no
 | 5 | **Tokens** | Gives the run a coordinator dispatched a GitHub App token for its own repository only, with the fewest permissions and no push. | [tokens](docs/tokens.md) |
 | 6 | **PR state** | Keeps what is queued and running, the last reviewed commit, the last approval and the pause of each PR, so Manki never parses its own comments. | [PR state](docs/state.md) |
 | 7 | **Thread resolution** | Resolves and reopens Manki's review threads for the run, which GitHub only allows with `contents: write`. | [thread resolution](docs/resolve.md) |
-| 8 | **Review memory** | Reads and writes each public repository's learnings in the central `review-memory` repository. No memory token leaves the Worker. | [memory](docs/memory.md) |
+| 8 | **Review memory** | Stores each public repository's memory entries and fix-rate history in a Durable Object of its own, and cleans them up daily. | [memory](docs/memory.md) |
 | 9 | **Reconciler** | Every 5 minutes, redelivers failed webhooks and catches up pull requests whose head never got a review. | [reconciler](docs/reconciler.md) |
 | 10 | **Log watch** | Every hour, scans the Worker's logs for warning signs and keeps one GitHub issue open while they last. | [operations](docs/operations.md#log-watch) |
 
@@ -50,33 +50,34 @@ flowchart LR
         LIM["InstallationLimiter<br/>one per installation"]
         REC["Reconciler<br/>cron every 5 minutes"]
         COORD["PrCoordinator<br/>one per PR, SQLite"]
+        MEM["RepoMemory<br/>one per repository, SQLite"]
         API["Run API<br/>/token /state /resolve /memory"]
         ROUTER --> LIM
         ROUTER --> COORD
         REC --> COORD
         COORD <--> API
+        API --> MEM
     end
 
     RUN["Manki run<br/>GitHub Actions"]
     PR(["Pull request<br/>review, threads, Manki check"])
-    MEM[("review-memory<br/>repository")]
 
     EV -- "POST /webhook" --> ROUTER
     COORD -- "workflow_dispatch" --> RUN
     RUN <-- "OIDC token,<br/>scoped token" --> API
-    API --> MEM
     RUN --> PR
 ```
 
 The coordinator also writes to the pull request itself where no run is needed: the waiting check, skip and conflict notes, the notice with its review boxes on a pull request from a fork, reactions and `/manki help` answers. The reconciler talks to GitHub too, to redeliver failed webhooks and find pull requests that missed a review.
 
-Three [Durable Objects](https://developers.cloudflare.com/durable-objects/) hold all state:
+Four [Durable Objects](https://developers.cloudflare.com/durable-objects/) hold all state:
 
 | Durable Object | One per | Holds |
 |---|---|---|
 | `PrCoordinator` | Pull request or issue (`<repository id>:<number>`) | Seen deliveries, the work queue of each lane, active runs, PR state and settings |
 | `InstallationLimiter` | App installation | The hourly count of stored deliveries from people without write access |
 | `Reconciler` | Whole Worker (singleton) | The opt-in registry, each repository's allow list and the webhook redelivery scan position |
+| `RepoMemory` | Public repository (`<repository id>`) | Memory entries, fix-rate rows and the daily activity counts of the statistics |
 
 ## Life of a review
 
@@ -120,9 +121,11 @@ Every endpoint except `/webhook` takes the run's [GitHub OIDC token](https://doc
 | `POST /state/report` | The PR's active run | Records the reviewed commit, an approval or its withdrawal, and a pause | [PR state](docs/state.md) |
 | `POST /resolve` | Manki run | Resolves or reopens one of Manki's threads | [thread resolution](docs/resolve.md) |
 | `POST /access` | Manki run | Says whether an account is on the repository's allow list | [allow list](docs/coordinator.md#allow-list) |
-| `POST /memory/read` | Run of a public repository | Reads the repository's and the global memory files | [memory](docs/memory.md) |
-| `POST /memory/write` | Run of a public repository | Replaces one memory file, guarded by its blob sha | [memory](docs/memory.md) |
-| `POST /memory/append` | Run of a public repository | Appends lines to the fix-rate metrics | [memory](docs/memory.md) |
+| `POST /memory/read` | Run of a public repository | Reads the repository's memory entries, by path and status | [memory](docs/memory.md#entries) |
+| `POST /memory/write`, `/memory/merge`, `/memory/retire`, `/memory/remove` | Run of a public repository | Writes, merges, retires or removes one entry | [memory](docs/memory.md#entries) |
+| `POST /memory/use` | Run of a public repository | Counts uses and moves scores of entries in one write | [memory](docs/memory.md#entries) |
+| `POST /memory/fix-rate/append`, `/memory/fix-rate/read` | Run of a public repository | Records a merged PR's fix-rate row, returns the newest rows | [memory](docs/memory.md#fix-rate-and-statistics) |
+| `POST /memory/stats` | Run of a public repository | Returns the counts of the weekly statistics | [memory](docs/memory.md#fix-rate-and-statistics) |
 
 ## Security model
 
@@ -130,7 +133,7 @@ The Worker holds the App's private key, so the runs never do. What a run can rea
 
 - **Only the dispatched run gets anything.** A workflow of an allowed repository that the coordinator did not start, such as a `pull_request` or branch workflow, gets `403`.
 - **Only its own repository.** Every token covers the one repository in the OIDC `repository_id` claim, and every coordinator is named from that claim, never from the request body.
-- **No push.** `contents` is capped at `read` and `actions` at `read`. The writes that need more, such as resolving a thread or writing memory, happen inside the Worker with a token minted for that call alone.
+- **No push.** `contents` is capped at `read` and `actions` at `read`. The writes that need more, such as resolving a thread, happen inside the Worker with a token minted for that call alone.
 - **Outsiders pay only their own share.** Webhooks are accepted only for listed accounts, deliveries are deduplicated for 7 days, and comments from people without write access are capped per installation.
 - **Every token is audited.** Each mint logs one `token_minted` line with its purpose, repository and permissions, never the token. See [audit log](docs/tokens.md#audit-log).
 
@@ -165,6 +168,7 @@ npm run deploy     # deploy by hand, outside the workflow
 | `src/reconciler.ts` | `Reconciler`: redelivery and catch-up |
 | `src/oidc.ts`, `src/run-check.ts`, `src/app-jwt.ts`, `src/github.ts`, `src/permissions.ts` | OIDC checks, the dispatched-run check and token minting |
 | `src/state.ts`, `src/resolve.ts`, `src/memory.ts`, `src/access.ts` | `/state`, `/resolve`, `/memory` and `/access` |
+| `src/repo-memory.ts` | `RepoMemory`: memory entries, fix-rate rows and the daily clean-up |
 | `scripts/log-watch/` | The hourly log watch |
 
 </details>

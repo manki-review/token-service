@@ -3,7 +3,7 @@ import { createAppJWT } from './app-jwt';
 import type { Env } from './env';
 import { createInstallationToken, logMintedToken, type TokenAudit } from './github';
 import { failure, log } from './log';
-import { handleMemory, type MemoryOperation } from './memory';
+import { handleMemory, MEMORY_PATH, type MemoryOperation } from './memory';
 import { verifyWorkflowRequest } from './oidc';
 import { cappedPermissions, MANKI_PERMISSION_CAPS, type Permissions } from './permissions';
 import { RECONCILER_NAME } from './reconciler';
@@ -15,6 +15,7 @@ import { handleWebhook } from './webhook';
 export { PrCoordinator } from './coordinator';
 export { InstallationLimiter } from './limiter';
 export { Reconciler } from './reconciler';
+export { RepoMemory } from './repo-memory';
 
 interface MintedToken {
   token: string;
@@ -47,7 +48,7 @@ export default {
     }
     if (url.pathname === '/resolve') return handleResolve(request, env);
     if (url.pathname === '/access') return handleAccess(request, env);
-    const memory = url.pathname.match(/^\/memory\/(read|write|append)$/);
+    const memory = url.pathname.match(MEMORY_PATH);
     if (memory) return handleMemory(request, env, memory[1] as MemoryOperation);
     if (url.pathname !== '/token') {
       return Response.json({ error: 'Not found' }, { status: 404 });

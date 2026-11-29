@@ -1,143 +1,137 @@
-import { createAppJWT } from './app-jwt';
 import type { Env } from './env';
-import { createInstallationToken, getInstallation, githubApi, logMintedToken } from './github';
 import { failure, log } from './log';
-import { type OIDCClaims, verifyWorkflowRequest } from './oidc';
+import { verifyWorkflowRequest } from './oidc';
+import {
+  ENTRY_KINDS, ENTRY_SCOPES, ENTRY_STATUSES, type EntryKind, type EntryScope, type EntryStatus, type NewEntry, type Source, type Use,
+} from './repo-memory';
 import { dispatchedWorkflow } from './run-check';
 
-/** The files of a repository's own memory folder a run reads and replaces. */
-const REPO_FILES = ['learnings.yml', 'suppressions.yml', 'patterns.yml'] as const;
-/** The files of `_global` a run reads. No run writes them. */
-const GLOBAL_FILES = ['learnings.yml', 'conventions.md'] as const;
-/** The files of a repository's own memory folder a run appends lines to. */
-const APPEND_FILES = ['metrics/fix-rate.jsonl'] as const;
-/** The files of a repository's own memory folder a run may read one at a time. */
-const READ_FILES = [...REPO_FILES, ...APPEND_FILES] as const;
+const MEMORY_OPERATIONS = ['read', 'write', 'merge', 'retire', 'remove', 'use', 'fix-rate/append', 'fix-rate/read', 'stats'] as const;
+export type MemoryOperation = typeof MEMORY_OPERATIONS[number];
+/** The paths of the memory endpoints, with the operation as the first group. */
+export const MEMORY_PATH = new RegExp(`^/memory/(${MEMORY_OPERATIONS.join('|')})$`);
 
-const MAX_FILE_BYTES = 512 * 1024;
-/**
- * The largest an appended file grows. Each append reads and writes the whole file, which has to fit the Free plan's CPU
- * time, and the contents API returns a file of up to 1 MB in one call.
- */
-const MAX_APPEND_FILE_BYTES = 1_000_000;
-const MAX_LINE_BYTES = 16 * 1024;
-const MAX_LINES = 10;
-const MAX_MESSAGE_LENGTH = 200;
-/** Tries of an append that GitHub answers with a conflict, since another run appended meanwhile. */
-const APPEND_TRIES = 3;
-const SHA = /^[0-9a-f]{40}$/;
-
-export type MemoryOperation = 'read' | 'write' | 'append';
-
-type StoredFile = { text: string; sha: string } | null;
+const MAX_TEXT_LENGTH = 500;
+const MAX_WORDS_LENGTH = 4000;
+const MAX_PATTERN_LENGTH = 200;
+const MAX_PATH_LENGTH = 500;
+const MAX_CATEGORY_LENGTH = 100;
+const MAX_URL_LENGTH = 500;
+const MAX_LOGIN_LENGTH = 100;
+const MAX_SOURCES = 20;
+const MAX_PATHS = 5000;
+const MAX_CHANGES = 100;
+const MAX_ROW_BYTES = 16 * 1024;
+const DEFAULT_ROWS = 100;
+const MAX_ROWS = 1000;
+const DEFAULT_STATS_DAYS = 7;
+const MAX_STATS_DAYS = 90;
+/** The hex hash of cited lines. The Action picks the algorithm. */
+const HASH = /^[0-9a-f]{8,128}$/;
 
 const encoder = new TextEncoder();
-
-// workerd has the native base64 methods, which the TypeScript lib does not declare yet.
-type Base64Bytes = Uint8Array & { toBase64(): string };
-const fromBase64 = (Uint8Array as unknown as { fromBase64(text: string): Uint8Array }).fromBase64;
-
-function base64(text: string): string {
-  return (encoder.encode(text) as Base64Bytes).toBase64();
-}
-
-function decode(content: string): string {
-  return new TextDecoder().decode(fromBase64(content.replace(/\s/g, '')));
-}
-
-/** Returns `message` without control characters, cut to its limit, with the repository and run it comes from. */
-function commitMessage(message: unknown, claims: OIDCClaims): string | null {
-  if (typeof message !== 'string') return null;
-  const clean = message.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, MAX_MESSAGE_LENGTH);
-  return clean ? `${clean} (${claims.repository} run ${claims.run_id})` : null;
-}
-
-/** Mints a token that writes only the central memory repository. It is used here and never returned. */
-async function memoryToken(env: Env, repository: string, claims: OIDCClaims): Promise<string | null> {
-  const [owner, name] = repository.split('/');
-  const installation = await getInstallation(env, owner, name);
-  const jwt = await createAppJWT(env);
-  if (!installation) return null;
-  const response = await createInstallationToken(jwt, installation.id, { contents: 'write' }, { repositories: [name] });
-  if (!response.ok) throw new Error(`the memory token mint failed with ${response.status}`);
-  const data = await response.json() as { token: string; permissions: Record<string, string> };
-  logMintedToken({
-    purpose: 'memory', repository_id: Number(claims.repository_id), repository: claims.repository, run_id: claims.run_id,
-    installation_id: installation.id, permissions: data.permissions,
-  });
-  return data.token;
-}
-
-/** Reads `path` of the central memory repository. Null when it does not exist. */
-async function readFile(token: string, repository: string, path: string): Promise<StoredFile> {
-  const response = await githubApi(token, `/repos/${repository}/contents/${path}`);
-  if (response.status === 404) return null;
-  if (!response.ok) throw new Error(`reading ${path} failed with ${response.status}`);
-  const file = await response.json() as { type?: string; sha: string; encoding?: string; content?: string };
-  if (file.type !== 'file') throw new Error(`${path} is not a file`);
-  if (file.encoding === 'base64' && file.content !== undefined) return { text: decode(file.content), sha: file.sha };
-  // The contents API leaves out a file over 1 MB, which the blob API still returns.
-  const blob = await githubApi(token, `/repos/${repository}/git/blobs/${file.sha}`);
-  if (!blob.ok) throw new Error(`reading the blob of ${path} failed with ${blob.status}`);
-  return { text: decode((await blob.json() as { content: string }).content), sha: file.sha };
-}
-
-/** Replaces `path` with `text` if it still has `sha`, null for a new file. Returns the new sha, or null on a conflict. */
-async function putFile(token: string, repository: string, path: string, text: string, sha: string | null, message: string): Promise<string | null> {
-  const response = await githubApi(token, `/repos/${repository}/contents/${path}`, {
-    method: 'PUT',
-    body: { message, content: base64(text), ...(sha && { sha }) },
-  });
-  // A stale sha gives 409, and a missing sha for a file that exists gives a 422 that names the sha. Any other 422 is an
-  // error the run cannot fix by reading again.
-  if (response.status === 409) return null;
-  if (!response.ok) {
-    const text = await response.text();
-    if (response.status === 422 && /\bsha\b/i.test(text)) return null;
-    throw new Error(`writing ${path} failed with ${response.status}: ${text.slice(0, 200)}`);
-  }
-  return (await response.json() as { content: { sha: string } }).content.sha;
-}
-
-/** Returns the lines of an append, or why they are refused. Each line is one JSON object with no line break. */
-function appendLines(lines: unknown): string[] | string {
-  if (!Array.isArray(lines) || lines.length === 0 || lines.length > MAX_LINES) return `lines must hold 1 to ${MAX_LINES} lines`;
-  for (const line of lines) {
-    if (typeof line !== 'string' || /[\r\n]/.test(line) || encoder.encode(line).byteLength > MAX_LINE_BYTES) {
-      return `each line must be a string of at most ${MAX_LINE_BYTES} bytes without a line break`;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return 'each line must be JSON';
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 'each line must be a JSON object';
-  }
-  return lines as string[];
-}
-
 const bad = (error: string, status = 400) => Response.json({ error }, { status });
+const isObject = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+const absent = (value: unknown) => value === undefined || value === null;
+
+/** Whether `value` is a non-empty string of at most `max` characters on one line. */
+function isLine(value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.trim() !== '' && value.length <= max && !/[\r\n]/.test(value);
+}
+
+/** Returns the integer at `value` within 1 and `max`, `fallback` when it is missing, or null when it is out of range. */
+function boundedCount(value: unknown, fallback: number, max: number): number | null {
+  if (value === undefined) return fallback;
+  return isCount(value) && value <= max ? value : null;
+}
+
+/** Returns the source of a memory, or why it is refused. */
+function parseSource(value: unknown, name: string): Source | string {
+  if (!isObject(value) || !isLine(value.url, MAX_URL_LENGTH) || !/^https:\/\/\S+$/.test(value.url) || !isLine(value.by, MAX_LOGIN_LENGTH)) {
+    return `${name} must be { url, by } with an https url and the login of who decided`;
+  }
+  return { url: value.url, by: value.by };
+}
+
+/** Returns the entry a run writes, or why it is refused. A decision on a blocker is never stored. */
+function parseEntry(value: unknown): NewEntry | string {
+  if (!isObject(value)) return 'entry must be an object';
+  const { kind, text, words, scope, pattern, file, start_line: start, end_line: end, hash, category, severity, sources } = value;
+  if (!(ENTRY_KINDS as readonly unknown[]).includes(kind)) return `entry.kind must be one of ${ENTRY_KINDS.join(', ')}`;
+  if (!isLine(text, MAX_TEXT_LENGTH)) return `entry.text must be one line of at most ${MAX_TEXT_LENGTH} characters`;
+  if (words !== undefined && (typeof words !== 'string' || words.length > MAX_WORDS_LENGTH)) return `entry.words must be a string of at most ${MAX_WORDS_LENGTH} characters`;
+  if (!(ENTRY_SCOPES as readonly unknown[]).includes(scope)) return `entry.scope must be one of ${ENTRY_SCOPES.join(', ')}`;
+  const patterned = scope === 'glob' || scope === 'symbol';
+  if (patterned ? !isLine(pattern, MAX_PATTERN_LENGTH) : !absent(pattern)) {
+    return `entry.pattern must be one line of at most ${MAX_PATTERN_LENGTH} characters for a glob or symbol scope, and null otherwise`;
+  }
+  const filed = scope === 'lines' || scope === 'file';
+  if (filed ? !isLine(file, MAX_PATH_LENGTH) : !absent(file) && !isLine(file, MAX_PATH_LENGTH)) {
+    return `entry.file must be a path of at most ${MAX_PATH_LENGTH} characters, and is required for a lines or file scope`;
+  }
+  const cited = [start, end, hash].filter((field) => !absent(field)).length;
+  if (cited === 0 ? scope === 'lines' : cited < 3 || absent(file)) return 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them';
+  if (cited === 3 && (!isCount(start) || !isCount(end) || end < start)) return 'entry.start_line and entry.end_line must be lines with start_line at most end_line';
+  if (cited === 3 && (typeof hash !== 'string' || !HASH.test(hash))) return 'entry.hash must be a lower case hex hash';
+  if (!absent(category) && !isLine(category, MAX_CATEGORY_LENGTH)) return `entry.category must be one line of at most ${MAX_CATEGORY_LENGTH} characters`;
+  if (kind === 'decision' ? severity !== 'warning' && severity !== 'note' : !absent(severity)) {
+    return 'entry.severity must be warning or note for a decision, and null for a fact';
+  }
+  if (!Array.isArray(sources) || sources.length === 0 || sources.length > MAX_SOURCES) return `entry.sources must hold 1 to ${MAX_SOURCES} sources`;
+  const parsed: Source[] = [];
+  for (const source of sources) {
+    const checked = parseSource(source, 'each source');
+    if (typeof checked === 'string') return checked;
+    parsed.push(checked);
+  }
+  return {
+    kind: kind as EntryKind,
+    text: text as string,
+    words: (words as string | undefined) ?? '',
+    scope: scope as EntryScope,
+    pattern: patterned ? pattern as string : null,
+    file: (file as string | null | undefined) ?? null,
+    start_line: cited === 3 ? start as number : null,
+    end_line: cited === 3 ? end as number : null,
+    hash: cited === 3 ? hash as string : null,
+    category: (category as string | null | undefined) ?? null,
+    severity: kind === 'decision' ? severity as 'warning' | 'note' : null,
+    sources: parsed,
+  };
+}
+
+/** Returns the counter changes of a `use`, or why they are refused. */
+function parseUses(value: unknown): Use[] | string {
+  const refused = `changes must hold 1 to ${MAX_CHANGES} changes of { id, hit, score } that count a hit or move the score by 1`;
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_CHANGES) return refused;
+  const uses: Use[] = [];
+  for (const change of value) {
+    if (!isObject(change) || !isCount(change.id)) return refused;
+    const hit = change.hit ?? false;
+    const score = change.score ?? 0;
+    if (typeof hit !== 'boolean' || (score !== -1 && score !== 0 && score !== 1) || (!hit && score === 0)) return refused;
+    uses.push({ id: change.id, hit, score });
+  }
+  return uses;
+}
 
 /**
- * Serves `/memory/read`, `/memory/write` and `/memory/append` for the dispatched Manki run of a repository. The Worker
- * reads and writes the central memory repository itself, only under that repository's own folder, and reads `_global`.
- * No memory token leaves the Worker.
+ * Serves the `/memory/*` endpoints for the dispatched Manki run of a public repository. Each repository's memory is
+ * the `RepoMemory` object named by the OIDC `repository_id` claim, never by the body, so a run reaches only its own.
  */
 export async function handleMemory(request: Request, env: Env, operation: MemoryOperation): Promise<Response> {
   const verified = await verifyWorkflowRequest(request, env);
   if (verified instanceof Response) return verified;
   const { claims, body } = verified;
-  if (typeof body.pr !== 'number' || !Number.isSafeInteger(body.pr) || body.pr <= 0) return bad('pr must be a positive integer');
-  const repository = env.MEMORY_REPO;
-  if (!repository || !/^[^/]+\/[^/]+$/.test(repository)) return bad('no memory repository is configured', 503);
+  if (!isCount(body.pr)) return bad('pr must be a positive integer');
 
   const audit = { repository: claims.repository, pr: body.pr, run_id: claims.run_id, operation };
   const refuse = (error: string, reason: string) => {
     log('memory_refused', { ...audit, reason });
     return bad(`${error}: ${reason}`, 403);
   };
-  // Central memory is shared, so a private repository's code must never reach it.
+  // The service's operator keeps what the store holds, so a private repository's code must never reach it.
   if (claims.repository_visibility !== 'public') {
     return refuse('Only a public repository may use memory', `repository visibility is ${claims.repository_visibility ?? 'missing'}`);
   }
@@ -146,64 +140,84 @@ export async function handleMemory(request: Request, env: Env, operation: Memory
     ? workflow
     : await env.PR_COORDINATOR.getByName(`${claims.repository_id}:${body.pr}`).refuseRun(Number(claims.run_id), null, workflow.file, workflow.ref);
   if (refused !== null) return refuse('Only the run Manki dispatched may use memory', refused);
-  // A folder is `<login>/<repo>`, and a login never holds `_`, so no repository's folder can be inside `_global`.
-  const folder = claims.repository.toLowerCase();
 
+  const memory = env.REPO_MEMORY.getByName(claims.repository_id);
+  const changed = (fields: Record<string, unknown>) => log(`memory_${operation.replace(/\W/g, '_')}`, { ...audit, ...fields });
+  const missing = (id: number) => bad(`there is no entry ${id}`, 404);
   try {
-    const token = await memoryToken(env, repository, claims);
-    if (token === null) return bad(`the App is not installed on ${repository}`, 503);
-
-    if (operation === 'read') {
-      const read = async (prefix: string, files: readonly string[]) => Object.fromEntries(
-        await Promise.all(files.map(async (file) => [file, await readFile(token, repository, `${prefix}/${file}`)] as const)),
-      );
-      const { file } = body;
-      if (file === undefined) return Response.json({ repo: await read(folder, REPO_FILES), global: await read('_global', GLOBAL_FILES) });
-      if (typeof file !== 'string' || !(READ_FILES as readonly string[]).includes(file)) return bad(`file must be one of ${READ_FILES.join(', ')}`);
-      const stored = await readFile(token, repository, `${folder}/${file}`);
-      if (stored !== null && encoder.encode(stored.text).byteLength > MAX_APPEND_FILE_BYTES) {
-        log('memory_read_too_large', { ...audit, file });
-        return bad(`${file} is over ${MAX_APPEND_FILE_BYTES} bytes`, 413);
+    switch (operation) {
+      case 'read': {
+        const { paths } = body;
+        const status = body.status ?? 'active';
+        if (paths !== undefined && (!Array.isArray(paths) || paths.length > MAX_PATHS || !paths.every((path) => isLine(path, MAX_PATH_LENGTH)))) {
+          return bad(`paths must hold at most ${MAX_PATHS} paths of at most ${MAX_PATH_LENGTH} characters`);
+        }
+        if (status !== 'all' && !(ENTRY_STATUSES as readonly unknown[]).includes(status)) return bad(`status must be one of ${ENTRY_STATUSES.join(', ')}, all`);
+        return Response.json({ entries: await memory.entries((paths as string[] | undefined) ?? null, status as EntryStatus | 'all') });
       }
-      return Response.json({ repo: { [file]: stored } });
-    }
-
-    const message = commitMessage(body.message, claims);
-    if (message === null) return bad('message must be a non-empty string');
-
-    if (operation === 'write') {
-      const { file, content, sha } = body;
-      if (typeof file !== 'string' || !(REPO_FILES as readonly string[]).includes(file)) return bad(`file must be one of ${REPO_FILES.join(', ')}`);
-      if (typeof content !== 'string') return bad('content must be a string');
-      if (encoder.encode(content).byteLength > MAX_FILE_BYTES) return bad(`content is over ${MAX_FILE_BYTES} bytes`, 413);
-      if (sha !== null && (typeof sha !== 'string' || !SHA.test(sha))) return bad('sha must be the file\'s blob sha, or null for a new file');
-      const written = await putFile(token, repository, `${folder}/${file}`, content, sha, message);
-      log('memory_write', { ...audit, file, bytes: encoder.encode(content).byteLength, conflict: written === null });
-      return written === null ? bad('the file changed since it was read', 409) : Response.json({ sha: written });
-    }
-
-    const { file } = body;
-    if (typeof file !== 'string' || !(APPEND_FILES as readonly string[]).includes(file)) return bad(`file must be one of ${APPEND_FILES.join(', ')}`);
-    const lines = appendLines(body.lines);
-    if (typeof lines === 'string') return bad(lines);
-    const path = `${folder}/${file}`;
-    for (let attempt = 1; attempt <= APPEND_TRIES; attempt++) {
-      const current = await readFile(token, repository, path);
-      const before = current === null || current.text === '' || current.text.endsWith('\n') ? current?.text ?? '' : `${current.text}\n`;
-      const text = `${before}${lines.join('\n')}\n`;
-      if (encoder.encode(text).byteLength > MAX_APPEND_FILE_BYTES) {
-        log('memory_append_full', { ...audit, file });
-        return bad(`${file} would grow over ${MAX_APPEND_FILE_BYTES} bytes`, 413);
+      case 'write': {
+        const entry = parseEntry(body.entry);
+        if (typeof entry === 'string') return bad(entry);
+        const written = await memory.write(entry);
+        changed({ id: written.id, kind: written.kind });
+        return Response.json({ entry: written });
       }
-      const written = await putFile(token, repository, path, text, current?.sha ?? null, message);
-      if (written !== null) {
-        log('memory_append', { ...audit, file, lines: lines.length, attempt });
-        return Response.json({ sha: written });
+      case 'merge': {
+        const { id } = body;
+        if (!isCount(id)) return bad('id must be a positive integer');
+        const source = parseSource(body.source, 'source');
+        if (typeof source === 'string') return bad(source);
+        if (!absent(body.text) && !isLine(body.text, MAX_TEXT_LENGTH)) return bad(`text must be one line of at most ${MAX_TEXT_LENGTH} characters`);
+        const merged = await memory.merge(id, source, (body.text as string | null | undefined) ?? null);
+        if (merged === 'missing') return missing(id);
+        if (merged === 'retired') return bad(`entry ${id} is retired`, 409);
+        changed({ id });
+        return Response.json({ entry: merged });
+      }
+      case 'retire': {
+        const { id } = body;
+        if (!isCount(id)) return bad('id must be a positive integer');
+        const retired = await memory.retire(id);
+        if (retired === null) return missing(id);
+        changed({ id });
+        return Response.json({ entry: retired });
+      }
+      case 'remove': {
+        const { id } = body;
+        if (!isCount(id)) return bad('id must be a positive integer');
+        if (!(await memory.remove(id))) return missing(id);
+        changed({ id });
+        return Response.json({ id });
+      }
+      case 'use': {
+        const uses = parseUses(body.changes);
+        if (typeof uses === 'string') return bad(uses);
+        const result = await memory.use(uses);
+        changed({ changes: uses.length, removed: result.removed.length, missing: result.missing.length });
+        return Response.json(result);
+      }
+      case 'fix-rate/append': {
+        if (!isObject(body.row)) return bad('row must be a JSON object');
+        const row = JSON.stringify(body.row);
+        if (encoder.encode(row).byteLength > MAX_ROW_BYTES) return bad(`row is over ${MAX_ROW_BYTES} bytes`, 413);
+        const replaced = await memory.appendFixRate(body.pr, row);
+        changed({ replaced });
+        return Response.json({ replaced });
+      }
+      case 'fix-rate/read': {
+        const limit = boundedCount(body.limit, DEFAULT_ROWS, MAX_ROWS);
+        if (limit === null) return bad(`limit must be an integer from 1 to ${MAX_ROWS}`);
+        // The rows are stored as JSON text, so the reply is joined without parsing them.
+        const rows = await memory.fixRate(limit);
+        return new Response(`{"rows":[${rows.join(',')}]}`, { headers: { 'Content-Type': 'application/json' } });
+      }
+      case 'stats': {
+        const days = boundedCount(body.days, DEFAULT_STATS_DAYS, MAX_STATS_DAYS);
+        if (days === null) return bad(`days must be an integer from 1 to ${MAX_STATS_DAYS}`);
+        return Response.json(await memory.stats(days));
       }
     }
-    log('memory_append_conflict', { ...audit, file });
-    return bad(`${file} kept changing, try again`, 409);
   } catch (error) {
-    return failure(502, `Memory ${operation} failed`, { ...audit, detail: String(error) });
+    return failure(500, `Memory ${operation} failed`, { ...audit, detail: String(error) });
   }
 }

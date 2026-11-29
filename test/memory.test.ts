@@ -1,239 +1,249 @@
+import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { INSTALLATION_CACHE_MS } from '../src/github';
+import { ENTRY_CAPS, type NewEntry } from '../src/repo-memory';
 import {
   apiRequests,
   dispatchedEnv,
   DISPATCHED_RUN_ID,
+  freezeClock,
   logged,
   oidcToken,
   OWNER,
-  passInstallationCache,
   postToken,
   REPO,
-  REPOSITORY_ID,
+  RUNTIME_ENV,
   stubGitHub,
-  type GitHubStub,
 } from './helpers';
 
-const MEMORY = 'manki-review/review-memory';
-const MEMORY_INSTALLATION = 555;
-const FOLDER = `${OWNER}/${REPO}`;
-const sha = (n: number) => String(n).padStart(40, '0');
-
-function base64(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
-  return btoa(binary);
-}
+const DAY = 24 * 60 * 60_000;
+const SOURCE = { url: 'https://github.com/manki-review/manki/pull/7#discussion_r1', by: 'maintainer' };
+const DECISION = {
+  kind: 'decision', text: 'The retry loop is bounded by the caller.', words: 'The caller caps retries.', scope: 'lines',
+  file: 'src/retry.ts', start_line: 10, end_line: 14, hash: 'a1b2c3d4e5f60718', category: 'correctness', severity: 'warning', sources: [SOURCE],
+};
+const FACT = { kind: 'fact', text: 'The input is checked in `parse.ts`.', scope: 'glob', pattern: 'src/parse/**', sources: [SOURCE] };
 
 let log: ReturnType<typeof vi.spyOn>;
+let advance: (ms: number) => number;
+/** Each test uses a repository id of its own, so no test sees the memory another one wrote. */
+let repositoryId = 500_000;
+/** The clock a test left behind. The next test starts past it, so it looks up the installation again. */
+let lastClock = Date.now();
 
 beforeEach(() => {
-  passInstallationCache();
+  advance = freezeClock(lastClock + INSTALLATION_CACHE_MS);
+  repositoryId++;
   log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  stubGitHub();
 });
 
 afterEach(() => {
+  lastClock = Date.now();
   vi.useRealTimers();
-  expect(log.mock.calls.flat().join('\n')).not.toContain('ghs_');
 });
 
-/**
- * A fake central memory repository holding `files` by path. Each write must name the stored sha, as GitHub requires,
- * and `conflicts` makes the next writes fail as if another run wrote first.
- */
-function fakeMemory(files: Record<string, string> = {}) {
-  const store = new Map(Object.entries(files).map(([path, text], i) => [path, { text, sha: sha(i + 1) }]));
-  const state = { store, writes: [] as Array<{ path: string; message: string; sha?: string }>, conflicts: 0, mints: [] as unknown[], next: 100 };
-  const paths = [
-    ...['learnings.yml', 'suppressions.yml', 'patterns.yml', 'metrics/fix-rate.jsonl'].map((file) => `${FOLDER}/${file}`),
-    '_global/learnings.yml', '_global/conventions.md',
-  ];
-  const api: GitHubStub['api'] = {
-    [`GET /repos/${MEMORY}/installation`]: { body: { id: MEMORY_INSTALLATION, permissions: { contents: 'write', metadata: 'read' } } },
-    [`POST /app/installations/${MEMORY_INSTALLATION}/access_tokens`]: async (request) => {
-      state.mints.push(await request.json());
-      return Response.json({ token: 'ghs_memory', expires_at: '2030-01-01T01:00:00Z', permissions: { contents: 'write', metadata: 'read' } }, { status: 201 });
-    },
-  };
-  for (const file of store.values()) {
-    api[`GET /repos/${MEMORY}/git/blobs/${file.sha}`] = () => Response.json({ sha: file.sha, encoding: 'base64', content: base64(file.text) });
-  }
-  for (const path of paths) {
-    api[`GET /repos/${MEMORY}/contents/${path}`] = () => {
-      const file = store.get(path);
-      if (!file) return Response.json({ message: 'Not Found' }, { status: 404 });
-      // GitHub leaves the content of a file over 1 MB out of the contents API.
-      const large = file.text.length > 1024 * 1024;
-      return Response.json({ type: 'file', sha: file.sha, encoding: large ? 'none' : 'base64', content: large ? '' : base64(file.text) });
-    };
-    api[`PUT /repos/${MEMORY}/contents/${path}`] = async (request) => {
-      const body = await request.json() as { message: string; content: string; sha?: string };
-      state.writes.push({ path, message: body.message, sha: body.sha });
-      const current = store.get(path);
-      if (state.conflicts > 0 || current?.sha !== body.sha) {
-        state.conflicts = Math.max(0, state.conflicts - 1);
-        return current && !body.sha
-          ? Response.json({ message: 'Invalid request.\n\n"sha" wasn\'t supplied.' }, { status: 422 })
-          : Response.json({ message: 'conflict' }, { status: 409 });
-      }
-      const next = { text: new TextDecoder().decode(Uint8Array.from(atob(body.content), (c) => c.charCodeAt(0))), sha: sha(state.next++) };
-      store.set(path, next);
-      return Response.json({ content: { sha: next.sha } }, { status: current ? 200 : 201 });
-    };
-  }
-  return { state, requests: stubGitHub({ api }) };
-}
-
 const { env } = dispatchedEnv();
+const memory = () => RUNTIME_ENV.REPO_MEMORY.getByName(String(repositoryId));
 
 async function call(operation: string, body: Record<string, unknown> = {}, options: { env?: typeof env; claims?: Record<string, unknown> } = {}) {
-  const token = await oidcToken({ claims: options.claims });
+  const token = await oidcToken({ claims: { repository_id: String(repositoryId), ...options.claims } });
   const response = await postToken({ env: options.env ?? env, path: `/memory/${operation}`, token, body: { owner: OWNER, repo: REPO, pr: 7, ...body } });
-  return { status: response.status, body: await response.json() as Record<string, unknown> };
+  return { status: response.status, body: await response.json() as Record<string, any> };
 }
 
-describe('/memory', () => {
-  it('reads the repository\'s own memory files and `_global`, with a token for the memory repository alone', async () => {
-    const { state } = fakeMemory({
-      [`${FOLDER}/learnings.yml`]: '- id: l1\n  content: Use tabs\n',
-      '_global/conventions.md': 'Write short commits.\n',
-      'xdustinface/rust-dashcore/learnings.yml': '- id: other\n',
+async function write(entry: Record<string, unknown>): Promise<Record<string, any>> {
+  const { status, body } = await call('write', { entry });
+  expect(status).toBe(200);
+  return body.entry;
+}
+
+describe('/memory entries', () => {
+  it('writes an entry with the store\'s own id, counters and status, and reads it back', async () => {
+    const written = await write(DECISION);
+    expect(written).toEqual({
+      ...DECISION, id: 1, pattern: null, score: 2, hits: 0, last_hit: null, created_at: new Date(Date.now()).toISOString(), status: 'active', retired_at: null,
     });
-    expect(await call('read')).toEqual({
-      status: 200,
-      body: {
-        repo: { 'learnings.yml': { text: '- id: l1\n  content: Use tabs\n', sha: sha(1) }, 'suppressions.yml': null, 'patterns.yml': null },
-        global: { 'learnings.yml': null, 'conventions.md': { text: 'Write short commits.\n', sha: sha(2) } },
-      },
-    });
-    expect(state.mints).toEqual([{ permissions: { contents: 'write' }, repositories: ['review-memory'] }]);
-    expect(logged(log, 'token_minted')).toMatchObject([{ purpose: 'memory', repository: FOLDER, run_id: String(DISPATCHED_RUN_ID), installation_id: MEMORY_INSTALLATION }]);
+    expect(await write({ ...FACT, words: undefined })).toMatchObject({ id: 2, words: '', file: null, start_line: null, severity: null, category: null });
+    expect((await call('read')).body.entries.map((entry: { id: number }) => entry.id)).toEqual([1, 2]);
+    expect(logged(log, 'memory_write')).toMatchObject([{ repository: `${OWNER}/${REPO}`, pr: 7, run_id: String(DISPATCHED_RUN_ID), id: 1, kind: 'decision' }, { id: 2 }]);
+    // The daily clean-up starts with the first entry.
+    expect(await runInDurableObject(memory(), (_instance, state) => state.storage.getAlarm())).toBe(Date.now() + DAY);
   });
 
-  it('reads one file of the repository\'s own folder when the body names it', async () => {
-    fakeMemory({
-      [`${FOLDER}/metrics/fix-rate.jsonl`]: '{"pr":1}\n',
-      [`${FOLDER}/learnings.yml`]: '- id: l1\n',
-      'xdustinface/rust-dashcore/metrics/fix-rate.jsonl': '{"pr":2}\n',
-    });
-    expect(await call('read', { file: 'metrics/fix-rate.jsonl' })).toEqual({ status: 200, body: { repo: { 'metrics/fix-rate.jsonl': { text: '{"pr":1}\n', sha: sha(1) } } } });
-    expect(await call('read', { file: 'patterns.yml' })).toEqual({ status: 200, body: { repo: { 'patterns.yml': null } } });
+  it('keeps each repository\'s memory in the object of its repository id claim', async () => {
+    await write(DECISION);
+    expect((await call('read', {}, { claims: { repository_id: String(repositoryId + 1_000_000) } })).body).toEqual({ entries: [] });
+    expect((await call('read')).body.entries).toHaveLength(1);
+  });
+
+  it('reads the entries of the given paths, every glob, symbol and repo entry, and the given status', async () => {
+    const lines = await write(DECISION);
+    const file = await write({ ...DECISION, scope: 'file', file: 'src/other.ts', start_line: null, end_line: null, hash: null });
+    const glob = await write(FACT);
+    const symbol = await write({ ...FACT, scope: 'symbol', pattern: 'parseConfig', file: 'src/config.ts' });
+    const repo = await write({ ...FACT, scope: 'repo', pattern: null });
+    const ids = async (body: Record<string, unknown>) => (await call('read', body)).body.entries.map((entry: { id: number }) => entry.id);
+    expect(await ids({ paths: ['src/retry.ts'] })).toEqual([lines.id, glob.id, symbol.id, repo.id]);
+    expect(await ids({ paths: [] })).toEqual([glob.id, symbol.id, repo.id]);
+    expect(await ids({})).toEqual([lines.id, file.id, glob.id, symbol.id, repo.id]);
+    await call('retire', { id: file.id });
+    expect(await ids({ paths: ['src/other.ts'], status: 'retired' })).toEqual([file.id]);
+    expect(await ids({ status: 'all' })).toEqual([lines.id, file.id, glob.id, symbol.id, repo.id]);
+    expect(await call('read', { status: 'gone' })).toEqual({ status: 400, body: { error: 'status must be one of active, retired, all' } });
+    expect(await call('read', { paths: ['a\nb'] })).toEqual({ status: 400, body: { error: 'paths must hold at most 5000 paths of at most 500 characters' } });
   });
 
   it.each([
-    ['a file of `_global`', '_global/learnings.yml'],
-    ['a path into another folder', '../../xdustinface/rust-dashcore/metrics/fix-rate.jsonl'],
-    ['a file name that is no string', 7],
-  ])('refuses a read of %s', async (_case, file) => {
-    fakeMemory();
-    expect(await call('read', { file })).toEqual({
-      status: 400, body: { error: 'file must be one of learnings.yml, suppressions.yml, patterns.yml, metrics/fix-rate.jsonl' },
+    ['a kind it does not know', { kind: 'rule' }, 'entry.kind must be one of decision, fact'],
+    ['text over two lines', { text: 'One.\nTwo.' }, 'entry.text must be one line of at most 500 characters'],
+    ['a scope it does not know', { scope: 'module' }, 'entry.scope must be one of lines, file, glob, symbol, repo'],
+    ['a decision on a blocker', { severity: 'blocker' }, 'entry.severity must be warning or note for a decision, and null for a fact'],
+    ['a fact with a severity', { kind: 'fact', severity: 'note' }, 'entry.severity must be warning or note for a decision, and null for a fact'],
+    ['a lines scope without lines', { start_line: null, end_line: null, hash: null }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
+    ['lines without a hash', { hash: undefined }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
+    ['lines without a file', { scope: 'repo', file: null }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
+    ['lines that end before they start', { start_line: 14, end_line: 10 }, 'entry.start_line and entry.end_line must be lines with start_line at most end_line'],
+    ['a hash that is not hex', { hash: 'not a hash' }, 'entry.hash must be a lower case hex hash'],
+    ['a file scope without a file', { scope: 'file', file: null, start_line: null, end_line: null, hash: null }, 'entry.file must be a path of at most 500 characters, and is required for a lines or file scope'],
+    ['a glob scope without a pattern', { scope: 'glob' }, 'entry.pattern must be one line of at most 200 characters for a glob or symbol scope, and null otherwise'],
+    ['a pattern on a lines scope', { pattern: 'src/**' }, 'entry.pattern must be one line of at most 200 characters for a glob or symbol scope, and null otherwise'],
+    ['no source', { sources: [] }, 'entry.sources must hold 1 to 20 sources'],
+    ['a source that is no https url', { sources: [{ url: 'javascript:alert(1)', by: 'x' }] }, 'each source must be { url, by } with an https url and the login of who decided'],
+  ])('refuses to write %s', async (_case, change, error) => {
+    expect(await call('write', { entry: { ...DECISION, ...change } })).toEqual({ status: 400, body: { error } });
+    expect((await call('read', { status: 'all' })).body.entries).toEqual([]);
+  });
+
+  it('merges the same memory into an active entry, adding the source once and keeping the more precise text', async () => {
+    const { id } = await write(DECISION);
+    const other = { url: 'https://github.com/manki-review/manki/pull/9#discussion_r2', by: 'owner' };
+    expect((await call('merge', { id, source: other, text: 'The caller bounds the retry loop to 3 tries.' })).body.entry)
+      .toMatchObject({ score: 3, text: 'The caller bounds the retry loop to 3 tries.', sources: [SOURCE, other] });
+    expect((await call('merge', { id, source: SOURCE })).body.entry)
+      .toMatchObject({ score: 4, text: 'The caller bounds the retry loop to 3 tries.', sources: [other, SOURCE], scope: 'lines', file: 'src/retry.ts' });
+    expect(await call('merge', { id: 99, source: SOURCE })).toEqual({ status: 404, body: { error: 'there is no entry 99' } });
+    await call('retire', { id });
+    expect(await call('merge', { id, source: SOURCE })).toEqual({ status: 409, body: { error: `entry ${id} is retired` } });
+  });
+
+  it('retires and removes one entry at a time', async () => {
+    const first = await write(DECISION);
+    const second = await write(FACT);
+    const retiredAt = new Date(Date.now()).toISOString();
+    expect((await call('retire', { id: first.id })).body.entry).toMatchObject({ id: first.id, status: 'retired', retired_at: retiredAt });
+    advance(DAY);
+    // A second retire keeps the first time.
+    expect((await call('retire', { id: first.id })).body.entry).toMatchObject({ retired_at: retiredAt });
+    expect(await call('remove', { id: second.id })).toEqual({ status: 200, body: { id: second.id } });
+    expect(await call('remove', { id: second.id })).toEqual({ status: 404, body: { error: `there is no entry ${second.id}` } });
+    expect(await call('retire', { id: second.id })).toEqual({ status: 404, body: { error: `there is no entry ${second.id}` } });
+    expect(await call('remove', { id: 'one' })).toEqual({ status: 400, body: { error: 'id must be a positive integer' } });
+    expect((await call('read', { status: 'all' })).body.entries.map((entry: { id: number }) => entry.id)).toEqual([first.id]);
+  });
+
+  it('counts uses and moves scores in one write, removing an entry whose score falls to 0', async () => {
+    const used = await write(DECISION);
+    const dropped = await write(FACT);
+    advance(1000);
+    expect(await call('use', { changes: [{ id: used.id, hit: true, score: 1 }, { id: dropped.id, score: -1 }, { id: dropped.id, hit: true, score: -1 }, { id: 99, hit: true }] }))
+      .toEqual({ status: 200, body: { updated: [used.id, dropped.id], removed: [dropped.id], missing: [99] } });
+    expect((await call('read')).body.entries).toMatchObject([{ id: used.id, score: 3, hits: 1, last_hit: new Date(Date.now()).toISOString() }]);
+    expect(await call('use', { changes: [{ id: used.id }] }))
+      .toEqual({ status: 400, body: { error: 'changes must hold 1 to 100 changes of { id, hit, score } that count a hit or move the score by 1' } });
+    expect((await call('use', { changes: [{ id: used.id, score: 2 }] })).status).toBe(400);
+  });
+
+  it('retires the entries of a kind past its cap, unused the longest first', async () => {
+    const store = memory();
+    const entry: NewEntry = { ...DECISION, kind: 'decision', scope: 'lines', severity: 'warning', pattern: null };
+    const ids: number[] = [];
+    for (let i = 0; i < ENTRY_CAPS.decision; i++) {
+      ids.push((await store.write(entry)).id);
+      advance(1000);
+    }
+    await store.use([{ id: ids[0], hit: true, score: 0 }]);
+    const newest = await store.write(entry);
+    const retired = await store.entries(null, 'retired');
+    expect(retired.map((row) => row.id)).toEqual([ids[1]]);
+    expect((await store.entries(null, 'active')).map((row) => row.id)).toContain(newest.id);
+    expect((await store.stats(7)).activity).toMatchObject({ written: { decision: ENTRY_CAPS.decision + 1 }, capped: { decision: 1 }, used: { decision: 1 } });
+  });
+
+  it('expires unused facts, purges retired entries and old counts each day, and stops once the store is empty', async () => {
+    const store = memory();
+    const decision = await write(DECISION);
+    const stale = await write(FACT);
+    const fresh = await write(FACT);
+    await call('retire', { id: decision.id });
+    advance(60 * DAY);
+    await call('use', { changes: [{ id: fresh.id, hit: true }] });
+    advance(31 * DAY);
+    await runDurableObjectAlarm(store);
+    expect((await call('read', { status: 'all' })).body.entries).toMatchObject([
+      { id: stale.id, status: 'retired', retired_at: new Date(Date.now()).toISOString() }, { id: fresh.id, status: 'active' },
+    ]);
+    expect(logged(log, 'memory_cleanup')).toMatchObject([{ repository_id: String(repositoryId), expired: 1, capped: 0, purged: 1 }]);
+    expect((await call('stats', { days: 1 })).body).toEqual({
+      since: new Date(Math.floor(Date.now() / DAY) * DAY).toISOString(),
+      entries: { decision: { active: 0, retired: 0 }, fact: { active: 1, retired: 1 } },
+      fix_rate_rows: 0,
+      activity: { expired: { fact: 1 }, purged: { decision: 1 } },
     });
-  });
+    expect(await runInDurableObject(store, (_instance, state) => state.storage.getAlarm())).toBe(Date.now() + DAY);
 
-  it('refuses a read of one file over 1,000,000 bytes', async () => {
-    fakeMemory({ [`${FOLDER}/metrics/fix-rate.jsonl`]: 'x'.repeat(1_000_001) });
-    expect(await call('read', { file: 'metrics/fix-rate.jsonl' })).toEqual({ status: 413, body: { error: 'metrics/fix-rate.jsonl is over 1000000 bytes' } });
-    expect(logged(log, 'memory_read_too_large')).toMatchObject([{ file: 'metrics/fix-rate.jsonl' }]);
+    // A decision has no time expiry. Once every entry and count is gone, no alarm is set again.
+    await call('remove', { id: stale.id });
+    await call('remove', { id: fresh.id });
+    advance(91 * DAY);
+    await runDurableObjectAlarm(store);
+    expect((await call('stats')).body).toMatchObject({ entries: { decision: { active: 0, retired: 0 }, fact: { active: 0, retired: 0 } }, activity: {} });
+    expect(await runInDurableObject(store, (_instance, state) => state.storage.getAlarm())).toBeNull();
   });
+});
 
-  it('replaces a file of the repository\'s own folder only while it still has the sha the run read', async () => {
-    const { state } = fakeMemory({ [`${FOLDER}/suppressions.yml`]: '[]\n' });
-    const write = (sha: string | null, message = 'Add suppression: noisy\nlint') =>
-      call('write', { file: 'suppressions.yml', content: '- pattern: noisy\n', sha, message });
-    expect(await write(sha(1))).toEqual({ status: 200, body: { sha: sha(100) } });
-    expect(state.store.get(`${FOLDER}/suppressions.yml`)?.text).toBe('- pattern: noisy\n');
-    expect(state.writes.at(-1)).toEqual({ path: `${FOLDER}/suppressions.yml`, message: `Add suppression: noisy lint (${FOLDER} run ${DISPATCHED_RUN_ID})`, sha: sha(1) });
-    // The run read an older version, or thought the file was new.
-    expect(await write(sha(1))).toEqual({ status: 409, body: { error: 'the file changed since it was read' } });
-    expect(await write(null)).toEqual({ status: 409, body: { error: 'the file changed since it was read' } });
-    // A new file takes a null sha.
-    expect((await call('write', { file: 'patterns.yml', content: '[]\n', sha: null, message: 'Add patterns' })).status).toBe(200);
+describe('/memory fix rate and stats', () => {
+  it('records one row per merged PR and returns the newest rows first', async () => {
+    expect(await call('fix-rate/append', { pr: 7, row: { pr: 7, rounds: 1 } })).toEqual({ status: 200, body: { replaced: false } });
+    advance(1000);
+    await call('fix-rate/append', { pr: 8, row: { pr: 8, rounds: 2 } });
+    advance(1000);
+    // A run that records its PR again replaces the row.
+    expect(await call('fix-rate/append', { pr: 7, row: { pr: 7, rounds: 3 } })).toEqual({ status: 200, body: { replaced: true } });
+    expect(await call('fix-rate/read')).toEqual({ status: 200, body: { rows: [{ pr: 7, rounds: 3 }, { pr: 8, rounds: 2 }] } });
+    expect(await call('fix-rate/read', { limit: 1 })).toEqual({ status: 200, body: { rows: [{ pr: 7, rounds: 3 }] } });
+    expect((await call('stats')).body).toMatchObject({ fix_rate_rows: 2 });
   });
 
   it.each([
-    ['a file of `_global`', { file: '_global/learnings.yml' }, 400, 'file must be one of learnings.yml, suppressions.yml, patterns.yml'],
-    ['a path into another folder', { file: '../../xdustinface/rust-dashcore/learnings.yml' }, 400, 'file must be one of learnings.yml, suppressions.yml, patterns.yml'],
-    ['the append-only file', { file: 'metrics/fix-rate.jsonl' }, 400, 'file must be one of learnings.yml, suppressions.yml, patterns.yml'],
-    ['content over 512 KB', { content: 'x'.repeat(512 * 1024 + 1) }, 413, 'content is over 524288 bytes'],
-    ['a sha that is no blob sha', { sha: 'main' }, 400, 'sha must be the file\'s blob sha, or null for a new file'],
-    ['no message', { message: '\n' }, 400, 'message must be a non-empty string'],
-    ['no pr', { pr: undefined }, 400, 'pr must be a positive integer'],
-  ])('refuses a write of %s', async (_case, change, status, error) => {
-    const { state } = fakeMemory();
-    expect(await call('write', { file: 'learnings.yml', content: '[]\n', sha: null, message: 'Add learning', ...change })).toEqual({ status, body: { error } });
-    expect(state.writes).toEqual([]);
+    ['fix-rate/append', { row: [7] }, 400, 'row must be a JSON object'],
+    ['fix-rate/append', { row: { a: 'x'.repeat(16 * 1024) } }, 413, 'row is over 16384 bytes'],
+    ['fix-rate/read', { limit: 1001 }, 400, 'limit must be an integer from 1 to 1000'],
+    ['stats', { days: 0 }, 400, 'days must be an integer from 1 to 90'],
+  ])('refuses %s with %j', async (operation, body, status, error) => {
+    expect(await call(operation, body)).toEqual({ status, body: { error } });
   });
+});
 
-  it('refuses a write that names another repository than the run\'s token', async () => {
-    const { state } = fakeMemory();
-    const response = await call('write', { repo: 'other', file: 'learnings.yml', content: '[]\n', sha: null, message: 'Add learning' });
-    expect(response.status).toBe(403);
-    expect(logged(log, 'request_failed')).toMatchObject([{ detail: expect.stringContaining(`token is for ${OWNER}/${REPO}, requested ${OWNER}/other`) }]);
-    expect(state.writes).toEqual([]);
-  });
-
-  it('appends JSON lines, trying again when another run appended first', async () => {
-    const { state } = fakeMemory({ [`${FOLDER}/metrics/fix-rate.jsonl`]: '{"pr":1}' });
-    state.conflicts = 1;
-    expect(await call('append', { file: 'metrics/fix-rate.jsonl', lines: ['{"pr":7}', '{"pr":8}'], message: 'Record fix rate' })).toEqual({ status: 200, body: { sha: sha(100) } });
-    expect(state.store.get(`${FOLDER}/metrics/fix-rate.jsonl`)?.text).toBe('{"pr":1}\n{"pr":7}\n{"pr":8}\n');
-    expect(state.writes).toHaveLength(2);
-    // A missing file is created.
-    expect((await call('append', { file: 'metrics/fix-rate.jsonl', lines: ['{"pr":9}'], message: 'Record fix rate' })).status).toBe(200);
-
-    state.conflicts = 3;
-    expect(await call('append', { file: 'metrics/fix-rate.jsonl', lines: ['{"pr":10}'], message: 'Record fix rate' }))
-      .toEqual({ status: 409, body: { error: 'metrics/fix-rate.jsonl kept changing, try again' } });
-  });
-
-  it.each([
-    ['no lines', [], 'lines must hold 1 to 10 lines'],
-    ['11 lines', Array(11).fill('{}'), 'lines must hold 1 to 10 lines'],
-    ['a line with a line break', ['{}\n{}'], 'each line must be a string of at most 16384 bytes without a line break'],
-    ['a line over 16 KB', [`{"a":"${'x'.repeat(16 * 1024)}"}`], 'each line must be a string of at most 16384 bytes without a line break'],
-    ['a line that is no JSON', ['pr 7'], 'each line must be JSON'],
-    ['a line that is a JSON array', ['[7]'], 'each line must be a JSON object'],
-  ])('refuses an append of %s', async (_case, lines, error) => {
-    const { state } = fakeMemory();
-    expect(await call('append', { file: 'metrics/fix-rate.jsonl', lines, message: 'Record fix rate' })).toEqual({ status: 400, body: { error } });
-    expect(state.writes).toEqual([]);
-  });
-
-  it('reads a file over 1 MB, which the contents API leaves out, as a blob', async () => {
-    const big = `${'- id: l\n'.repeat(150_000)}`;
-    fakeMemory({ [`${FOLDER}/learnings.yml`]: big });
-    const { body } = await call('read');
-    expect((body.repo as Record<string, { text: string }>)['learnings.yml'].text).toBe(big);
-  });
-
-  it('refuses an append that would grow the file over 1 MB', async () => {
-    const { state } = fakeMemory({ [`${FOLDER}/metrics/fix-rate.jsonl`]: `${'x'.repeat(1_000_000 - 5)}\n` });
-    expect(await call('append', { file: 'metrics/fix-rate.jsonl', lines: ['{"pr":7}'], message: 'Record fix rate' }))
-      .toEqual({ status: 413, body: { error: 'metrics/fix-rate.jsonl would grow over 1000000 bytes' } });
-    expect(state.writes).toEqual([]);
-  });
-
-  it('reports a write GitHub refuses for another reason than the sha as an error, not a conflict', async () => {
-    fakeMemory();
-    stubGitHub({
-      api: {
-        [`GET /repos/${MEMORY}/installation`]: { body: { id: MEMORY_INSTALLATION, permissions: {} } },
-        [`POST /app/installations/${MEMORY_INSTALLATION}/access_tokens`]: { status: 201, body: { token: 'ghs_memory', permissions: {} } },
-        [`PUT /repos/${MEMORY}/contents/${FOLDER}/learnings.yml`]: { status: 422, body: { message: 'path is too long' } },
-      },
-    });
-    expect(await call('write', { file: 'learnings.yml', content: '[]\n', sha: null, message: 'Add learning' }))
-      .toEqual({ status: 502, body: { error: 'Memory write failed', request_id: expect.any(String) } });
-    expect(logged(log, 'request_failed')).toMatchObject([{ detail: expect.stringContaining('path is too long'), operation: 'write' }]);
+describe('/memory access', () => {
+  it('answers no endpoint of the memory files', async () => {
+    for (const path of ['/memory/append', '/memory/global']) {
+      const response = await postToken({ env, path, token: await oidcToken(), body: { owner: OWNER, repo: REPO, pr: 7 } });
+      expect(response.status).toBe(404);
+    }
   });
 
   it('refuses a body over 1 MB before it reads the token', async () => {
     const requests = stubGitHub();
-    const response = await call('write', { file: 'learnings.yml', content: 'x'.repeat(1024 * 1024), sha: null, message: 'Add learning' });
+    const response = await call('write', { entry: { ...DECISION, words: 'x'.repeat(1024 * 1024) } });
     expect(response).toEqual({ status: 413, body: { error: 'The body is over 1048576 bytes' } });
     expect(apiRequests(requests)).toEqual([]);
+  });
+
+  it('refuses a request that names another repository than the run\'s token', async () => {
+    const response = await call('write', { repo: 'other', entry: DECISION });
+    expect(response.status).toBe(403);
+    expect(logged(log, 'request_failed')).toMatchObject([{ detail: expect.stringContaining(`token is for ${OWNER}/${REPO}, requested ${OWNER}/other`) }]);
   });
 
   const NOT_DISPATCHED = 'Only the run Manki dispatched may use memory';
@@ -244,33 +254,19 @@ describe('/memory', () => {
     ['a private repository', { repository_visibility: 'private' }, null, NOT_PUBLIC, 'repository visibility is private'],
     ['an internal repository', { repository_visibility: 'internal' }, null, NOT_PUBLIC, 'repository visibility is internal'],
     ['a token without a visibility claim', { repository_visibility: undefined }, null, NOT_PUBLIC, 'repository visibility is missing'],
-  ])('refuses %s before it touches the memory repository', async (_case, claims, refusal, error, reason) => {
-    const { requests } = fakeMemory();
+  ])('refuses %s before it touches the store', async (_case, claims, refusal, error, reason) => {
+    const requests = stubGitHub();
     const { env: refusing, checks } = dispatchedEnv(refusal);
-    expect(await call('read', {}, { env: refusing, claims })).toEqual({ status: 403, body: { error: `${error}: ${reason}` } });
+    expect(await call('write', { entry: DECISION }, { env: refusing, claims })).toEqual({ status: 403, body: { error: `${error}: ${reason}` } });
     // Only the requesting repository's installation is looked up, as for every OIDC endpoint.
     expect(apiRequests(requests).map((request) => new URL(request.url).pathname)).toEqual([`/repos/${OWNER}/${REPO}/installation`]);
-    expect(checks).toEqual(refusal === null ? [] : [[`${REPOSITORY_ID}:7`, DISPATCHED_RUN_ID, null, 'manki.yml', 'refs/heads/main']]);
-    expect(logged(log, 'memory_refused')).toMatchObject([{ repository: FOLDER, pr: 7, operation: 'read', reason }]);
+    expect(checks).toEqual(refusal === null ? [] : [[`${repositoryId}:7`, DISPATCHED_RUN_ID, null, 'manki.yml', 'refs/heads/main']]);
+    expect(logged(log, 'memory_refused')).toMatchObject([{ repository: `${OWNER}/${REPO}`, pr: 7, operation: 'write', reason }]);
+    expect(await memory().entries(null, 'all')).toEqual([]);
   });
 
-  it('answers 503 without a memory repository, and 502 when GitHub fails', async () => {
-    fakeMemory();
-    expect(await call('read', {}, { env: { ...env, MEMORY_REPO: '' } })).toEqual({ status: 503, body: { error: 'no memory repository is configured' } });
-    passInstallationCache();
-    stubGitHub({ api: { [`GET /repos/${MEMORY}/installation`]: { status: 404 } } });
-    expect(await call('read')).toEqual({ status: 503, body: { error: `the App is not installed on ${MEMORY}` } });
-    passInstallationCache();
-    stubGitHub({ api: { [`GET /repos/${MEMORY}/installation`]: { status: 502 } } });
-    expect((await call('read')).status).toBe(502);
-    passInstallationCache();
-    stubGitHub({
-      api: {
-        [`GET /repos/${MEMORY}/installation`]: { body: { id: MEMORY_INSTALLATION, permissions: {} } },
-        [`POST /app/installations/${MEMORY_INSTALLATION}/access_tokens`]: { status: 500 },
-      },
-    });
-    expect((await call('read')).status).toBe(502);
-    expect(logged(log, 'request_failed')).toHaveLength(2);
+  it('refuses a body without a positive integer pr', async () => {
+    expect(await call('read', { pr: undefined })).toEqual({ status: 400, body: { error: 'pr must be a positive integer' } });
+    expect(await call('read', { pr: 0 })).toEqual({ status: 400, body: { error: 'pr must be a positive integer' } });
   });
 });

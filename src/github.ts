@@ -45,8 +45,8 @@ export async function getInstallation(env: Env, owner: string, repo: string): Pr
   return installation;
 }
 
-/** The repositories a token is limited to, by id or by name under the installation's account. */
-export type RepositoryScope = { repository_ids: number[] } | { repositories: string[] };
+/** The repositories a token is limited to, by id. */
+export type RepositoryScope = { repository_ids: number[] };
 
 /** Mints an installation token with `permissions` for the repositories in `scope`. */
 export async function createInstallationToken(
@@ -87,7 +87,7 @@ export type MintResult =
 
 /** The `token_minted` audit line of a minted token. `run_id` and `check_run_id` come from the requesting workflow's OIDC token. */
 export interface TokenAudit {
-  purpose: 'review' | 'memory' | 'coordinator' | 'reconciler' | 'run_check' | 'resolve' | 'writer_check';
+  purpose: 'review' | 'coordinator' | 'reconciler' | 'run_check' | 'resolve' | 'writer_check';
   repository_id: number;
   repository: string;
   installation_id: number;
