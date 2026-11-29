@@ -122,7 +122,7 @@ Every endpoint except `/webhook` takes the run's [GitHub OIDC token](https://doc
 | `POST /resolve` | Manki run | Resolves or reopens one of Manki's threads | [thread resolution](docs/resolve.md) |
 | `POST /access` | Manki run | Says whether an account is on the repository's allow list | [allow list](docs/coordinator.md#allow-list) |
 | `POST /memory/read` | Run of a public repository | Reads the repository's memory entries, by path and status | [memory](docs/memory.md#entries) |
-| `POST /memory/write`, `/memory/merge`, `/memory/retire`, `/memory/remove` | Run of a public repository | Writes, merges, retires or removes one entry | [memory](docs/memory.md#entries) |
+| `POST /memory/write`, `/memory/merge`, `/memory/move`, `/memory/retire`, `/memory/remove` | Run of a public repository | Writes, merges, moves, retires or removes one entry | [memory](docs/memory.md#entries) |
 | `POST /memory/use` | Run of a public repository | Counts uses and moves scores of entries in one write | [memory](docs/memory.md#entries) |
 | `POST /memory/fix-rate/append`, `/memory/fix-rate/read` | Run of a public repository | Records a merged PR's fix-rate row, returns the newest rows | [memory](docs/memory.md#fix-rate-and-statistics) |
 | `POST /memory/stats` | Run of a public repository | Returns the counts of the weekly statistics | [memory](docs/memory.md#fix-rate-and-statistics) |

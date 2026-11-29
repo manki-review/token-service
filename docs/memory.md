@@ -41,6 +41,8 @@ Times are ISO 8601 strings.
 
 **`POST /memory/merge`** with `{ id, source, text? }` merges the same memory into active entry `id`: the score rises by 1, `source` is added (moved to the end when it is there already, at most 20 kept), and `text`, when given, replaces the sentence. Scope and cited lines never change. Returns `{ entry }`, `404` for no such entry and `409` for a retired one. Logs `memory_merge`.
 
+**`POST /memory/move`** with `{ id, file, start_line?, end_line?, hash?, scope? }` moves active entry `id` to a renamed file. An entry that cites lines needs the new `start_line`, `end_line` and `hash`, and one that cites none takes none. The id, scope, score, hits and sources stay. Returns `{ entry }`, `404` for no such entry, and `409` for a retired entry, an entry without a file, lines that do not match the entry's, or a `scope` other than the entry's own. Logs `memory_move`.
+
 **`POST /memory/retire`** with `{ id }` retires entry `id` and returns `{ entry }`. An entry retired already keeps its time. `404` for no such entry. Logs `memory_retire`.
 
 **`POST /memory/remove`** with `{ id }` removes entry `id` and returns `{ id }`, or `404`. Logs `memory_remove`.
@@ -75,7 +77,7 @@ When it retired or removed anything, it logs `memory_cleanup` with the repositor
 }
 ```
 
-`activity` counts, by kind, the entries `written`, `merged`, `retired` and `removed` by runs, `used` (hits), and `expired`, `capped` and `purged` by the clean-up. An action with no count is left out.
+`activity` counts, by kind, the entries `written`, `merged`, `moved`, `retired` and `removed` by runs, `used` (hits), and `expired`, `capped` and `purged` by the clean-up. An action with no count is left out.
 
 ## Errors
 

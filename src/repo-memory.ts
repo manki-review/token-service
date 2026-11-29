@@ -60,6 +60,16 @@ export interface Entry extends NewEntry {
   retired_at: string | null;
 }
 
+/** The lines an entry cites, with their hash. */
+export interface CitedLines {
+  start_line: number;
+  end_line: number;
+  hash: string;
+}
+
+/** Why a move is refused: no such entry, a retired one, another scope, no file to move, or lines that do not match the entry's. */
+export type MoveRefusal = 'missing' | 'retired' | 'scope' | 'no_file' | 'lines';
+
 /** A change of an entry's counters: a use counts a hit, and the outcome moves the score by one. */
 export interface Use {
   id: number;
@@ -68,7 +78,7 @@ export interface Use {
 }
 
 /** What an action did in the statistics, by entry kind. */
-type Activity = 'written' | 'merged' | 'retired' | 'removed' | 'used' | 'expired' | 'capped' | 'purged';
+type Activity = 'written' | 'merged' | 'moved' | 'retired' | 'removed' | 'used' | 'expired' | 'capped' | 'purged';
 
 export interface MemoryStats {
   since: string;
@@ -207,6 +217,28 @@ export class RepoMemory extends DurableObject<Env> {
       ).one();
       this.count('merged', row.kind, 1, now);
       return toEntry(merged);
+    });
+  }
+
+  /**
+   * Moves active entry `id` to `file`, with new `lines` when it cites lines. The id, scope, score, hits and sources stay.
+   * An entry with cited lines needs new ones, and one without gets none. `scope`, when given, must be the entry's own.
+   */
+  move(id: number, file: string, lines: CitedLines | null, scope: EntryScope | null): Entry | MoveRefusal {
+    const now = Date.now();
+    return this.ctx.storage.transactionSync(() => {
+      const row = this.find(id);
+      if (!row) return 'missing';
+      if (row.status !== 'active') return 'retired';
+      if (scope !== null && scope !== row.scope) return 'scope';
+      if (row.file === null) return 'no_file';
+      if ((row.hash !== null) !== (lines !== null)) return 'lines';
+      const moved = this.sql.exec<EntryRow>(
+        'UPDATE entries SET file = ?, start_line = ?, end_line = ?, hash = ? WHERE id = ? RETURNING *',
+        file, lines?.start_line ?? null, lines?.end_line ?? null, lines?.hash ?? null, id,
+      ).one();
+      this.count('moved', row.kind, 1, now);
+      return toEntry(moved);
     });
   }
 

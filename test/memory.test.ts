@@ -101,7 +101,7 @@ describe('/memory entries', () => {
     ['a decision on a blocker', { severity: 'blocker' }, 'entry.severity must be warning or note for a decision, and null for a fact'],
     ['a fact with a severity', { kind: 'fact', severity: 'note' }, 'entry.severity must be warning or note for a decision, and null for a fact'],
     ['a lines scope without lines', { start_line: null, end_line: null, hash: null }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
-    ['lines without a hash', { hash: undefined }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
+    ['lines without a hash', { hash: undefined }, 'entry.start_line, entry.end_line and entry.hash go together'],
     ['lines without a file', { scope: 'repo', file: null }, 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them'],
     ['lines that end before they start', { start_line: 14, end_line: 10 }, 'entry.start_line and entry.end_line must be lines with start_line at most end_line'],
     ['a hash that is not hex', { hash: 'not a hash' }, 'entry.hash must be a lower case hex hash'],
@@ -125,6 +125,31 @@ describe('/memory entries', () => {
     expect(await call('merge', { id: 99, source: SOURCE })).toEqual({ status: 404, body: { error: 'there is no entry 99' } });
     await call('retire', { id });
     expect(await call('merge', { id, source: SOURCE })).toEqual({ status: 409, body: { error: `entry ${id} is retired` } });
+  });
+
+  it('moves an entry to a renamed file, keeping its id, scope, counters and sources', async () => {
+    const lines = await write(DECISION);
+    const file = await write({ ...FACT, scope: 'file', pattern: null, file: 'src/old.ts' });
+    const repo = await write({ ...FACT, scope: 'repo', pattern: null });
+    await call('use', { changes: [{ id: lines.id, hit: true, score: 1 }] });
+    const moved = { file: 'src/retry/loop.ts', start_line: 20, end_line: 24, hash: 'ffee0011ffee0011' };
+    expect((await call('move', { id: lines.id, scope: 'lines', ...moved })).body.entry)
+      .toMatchObject({ id: lines.id, scope: 'lines', ...moved, score: 3, hits: 1, sources: [SOURCE], text: DECISION.text });
+    expect((await call('move', { id: file.id, file: 'src/new.ts' })).body.entry).toMatchObject({ id: file.id, file: 'src/new.ts', start_line: null, hash: null });
+    expect(logged(log, 'memory_move')).toMatchObject([{ id: lines.id }, { id: file.id }]);
+    expect((await call('stats')).body.activity).toMatchObject({ moved: { decision: 1, fact: 1 } });
+
+    expect(await call('move', { id: 99, file: 'src/a.ts' })).toEqual({ status: 404, body: { error: 'there is no entry 99' } });
+    expect(await call('move', { id: lines.id, scope: 'file', file: 'src/a.ts' })).toEqual({ status: 409, body: { error: `a move keeps the scope of entry ${lines.id}` } });
+    expect(await call('move', { id: lines.id, file: 'src/a.ts' }))
+      .toEqual({ status: 409, body: { error: `entry ${lines.id} needs start_line, end_line and hash exactly when it cites lines` } });
+    expect(await call('move', { id: file.id, ...moved }))
+      .toEqual({ status: 409, body: { error: `entry ${file.id} needs start_line, end_line and hash exactly when it cites lines` } });
+    expect(await call('move', { id: repo.id, file: 'src/a.ts' })).toEqual({ status: 409, body: { error: `entry ${repo.id} cites no file to move` } });
+    expect(await call('move', { id: lines.id, file: 'src/a.ts', start_line: 3 })).toEqual({ status: 400, body: { error: 'start_line, end_line and hash go together' } });
+    expect(await call('move', { id: lines.id })).toEqual({ status: 400, body: { error: 'file must be a path of at most 500 characters' } });
+    await call('retire', { id: file.id });
+    expect(await call('move', { id: file.id, file: 'src/b.ts' })).toEqual({ status: 409, body: { error: `entry ${file.id} is retired` } });
   });
 
   it('retires and removes one entry at a time', async () => {

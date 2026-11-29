@@ -2,11 +2,11 @@ import type { Env } from './env';
 import { failure, log } from './log';
 import { verifyWorkflowRequest } from './oidc';
 import {
-  ENTRY_KINDS, ENTRY_SCOPES, ENTRY_STATUSES, type EntryKind, type EntryScope, type EntryStatus, type NewEntry, type Source, type Use,
+  type CitedLines, ENTRY_KINDS, ENTRY_SCOPES, ENTRY_STATUSES, type EntryKind, type EntryScope, type EntryStatus, type NewEntry, type Source, type Use,
 } from './repo-memory';
 import { dispatchedWorkflow } from './run-check';
 
-const MEMORY_OPERATIONS = ['read', 'write', 'merge', 'retire', 'remove', 'use', 'fix-rate/append', 'fix-rate/read', 'stats'] as const;
+const MEMORY_OPERATIONS = ['read', 'write', 'merge', 'move', 'retire', 'remove', 'use', 'fix-rate/append', 'fix-rate/read', 'stats'] as const;
 export type MemoryOperation = typeof MEMORY_OPERATIONS[number];
 /** The paths of the memory endpoints, with the operation as the first group. */
 export const MEMORY_PATH = new RegExp(`^/memory/(${MEMORY_OPERATIONS.join('|')})$`);
@@ -54,10 +54,24 @@ function parseSource(value: unknown, name: string): Source | string {
   return { url: value.url, by: value.by };
 }
 
+/**
+ * Returns the cited lines `start_line`, `end_line` and `hash` of `value`, null when it names none, or why they are
+ * refused. `prefix` names where they are in the body.
+ */
+function parseLines(value: Record<string, unknown>, prefix: string): CitedLines | null | string {
+  const { start_line: start, end_line: end, hash } = value;
+  const cited = [start, end, hash].filter((field) => !absent(field)).length;
+  if (cited === 0) return null;
+  if (cited < 3) return `${prefix}start_line, ${prefix}end_line and ${prefix}hash go together`;
+  if (!isCount(start) || !isCount(end) || end < start) return `${prefix}start_line and ${prefix}end_line must be lines with start_line at most end_line`;
+  if (typeof hash !== 'string' || !HASH.test(hash)) return `${prefix}hash must be a lower case hex hash`;
+  return { start_line: start, end_line: end, hash };
+}
+
 /** Returns the entry a run writes, or why it is refused. A decision on a blocker is never stored. */
 function parseEntry(value: unknown): NewEntry | string {
   if (!isObject(value)) return 'entry must be an object';
-  const { kind, text, words, scope, pattern, file, start_line: start, end_line: end, hash, category, severity, sources } = value;
+  const { kind, text, words, scope, pattern, file, category, severity, sources } = value;
   if (!(ENTRY_KINDS as readonly unknown[]).includes(kind)) return `entry.kind must be one of ${ENTRY_KINDS.join(', ')}`;
   if (!isLine(text, MAX_TEXT_LENGTH)) return `entry.text must be one line of at most ${MAX_TEXT_LENGTH} characters`;
   if (words !== undefined && (typeof words !== 'string' || words.length > MAX_WORDS_LENGTH)) return `entry.words must be a string of at most ${MAX_WORDS_LENGTH} characters`;
@@ -70,10 +84,9 @@ function parseEntry(value: unknown): NewEntry | string {
   if (filed ? !isLine(file, MAX_PATH_LENGTH) : !absent(file) && !isLine(file, MAX_PATH_LENGTH)) {
     return `entry.file must be a path of at most ${MAX_PATH_LENGTH} characters, and is required for a lines or file scope`;
   }
-  const cited = [start, end, hash].filter((field) => !absent(field)).length;
-  if (cited === 0 ? scope === 'lines' : cited < 3 || absent(file)) return 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them';
-  if (cited === 3 && (!isCount(start) || !isCount(end) || end < start)) return 'entry.start_line and entry.end_line must be lines with start_line at most end_line';
-  if (cited === 3 && (typeof hash !== 'string' || !HASH.test(hash))) return 'entry.hash must be a lower case hex hash';
+  const lines = parseLines(value, 'entry.');
+  if (typeof lines === 'string') return lines;
+  if (lines === null ? scope === 'lines' : absent(file)) return 'entry.start_line, entry.end_line and entry.hash go together with entry.file, and a lines scope needs them';
   if (!absent(category) && !isLine(category, MAX_CATEGORY_LENGTH)) return `entry.category must be one line of at most ${MAX_CATEGORY_LENGTH} characters`;
   if (kind === 'decision' ? severity !== 'warning' && severity !== 'note' : !absent(severity)) {
     return 'entry.severity must be warning or note for a decision, and null for a fact';
@@ -92,9 +105,9 @@ function parseEntry(value: unknown): NewEntry | string {
     scope: scope as EntryScope,
     pattern: patterned ? pattern as string : null,
     file: (file as string | null | undefined) ?? null,
-    start_line: cited === 3 ? start as number : null,
-    end_line: cited === 3 ? end as number : null,
-    hash: cited === 3 ? hash as string : null,
+    start_line: lines?.start_line ?? null,
+    end_line: lines?.end_line ?? null,
+    hash: lines?.hash ?? null,
     category: (category as string | null | undefined) ?? null,
     severity: kind === 'decision' ? severity as 'warning' | 'note' : null,
     sources: parsed,
@@ -173,6 +186,24 @@ export async function handleMemory(request: Request, env: Env, operation: Memory
         if (merged === 'retired') return bad(`entry ${id} is retired`, 409);
         changed({ id });
         return Response.json({ entry: merged });
+      }
+      case 'move': {
+        const { id, file, scope } = body;
+        if (!isCount(id)) return bad('id must be a positive integer');
+        if (!isLine(file, MAX_PATH_LENGTH)) return bad(`file must be a path of at most ${MAX_PATH_LENGTH} characters`);
+        const lines = parseLines(body, '');
+        if (typeof lines === 'string') return bad(lines);
+        if (!absent(scope) && !(ENTRY_SCOPES as readonly unknown[]).includes(scope)) return bad(`scope must be one of ${ENTRY_SCOPES.join(', ')}`);
+        const moved = await memory.move(id, file, lines, (scope as EntryScope | null | undefined) ?? null);
+        switch (moved) {
+          case 'missing': return missing(id);
+          case 'retired': return bad(`entry ${id} is retired`, 409);
+          case 'scope': return bad(`a move keeps the scope of entry ${id}`, 409);
+          case 'no_file': return bad(`entry ${id} cites no file to move`, 409);
+          case 'lines': return bad(`entry ${id} needs start_line, end_line and hash exactly when it cites lines`, 409);
+        }
+        changed({ id });
+        return Response.json({ entry: moved });
       }
       case 'retire': {
         const { id } = body;
