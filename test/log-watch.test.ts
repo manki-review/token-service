@@ -21,7 +21,7 @@ describe('findings', () => {
       event(23, { msg: 'coordinator_finished', work_id: 3, status: 'timed_out', note: 'run went past its timeout, cancel requested' }),
       event(22, { msg: 'coordinator_finished', work_id: 4, status: 'done', note: 'run completed' }),
       event(21, { msg: 'coordinator_requeued', work_id: 5, reason: 'run never started' }),
-      event(10, { msg: 'request_failed', status: 502, error: 'Memory append failed' }),
+      event(10, { msg: 'request_failed', status: 500, error: 'Memory write failed' }),
       event(9, { msg: 'coordinator_dispatch_error', work_id: 6, error: 'Error: dispatch failed with 503' }),
       // A waiting check GitHub forbids to end stays queued, and one that is gone leaves nothing.
       event(24.5, { msg: 'coordinator_waiting_check_refused', work_id: 8, check_id: 500, status: 403 }),
@@ -70,7 +70,7 @@ describe('findings', () => {
       {
         title: '5xx statuses (2)',
         lines: [
-          '08:50:00 `request_failed` manki-review/manki#1289: Memory append failed',
+          '08:50:00 `request_failed` manki-review/manki#1289: Memory write failed',
           '08:51:00 `coordinator_dispatch_error` manki-review/manki#1289 work 6: Error: dispatch failed with 503',
         ],
         requestIds: ['req-7', 'req-8'],
@@ -92,7 +92,7 @@ describe('findings', () => {
     const noRepo = { repo: undefined, pr: undefined };
     const signals = [
       event(10, { msg: 'coordinator_start_error', repo: 'acme/secret', pr: 7, work_id: 2, error: 'Error: reading acme/secret failed with 403' }),
-      event(9, { msg: 'request_failed', repo: undefined, repository: 'acme/secret', status: 502, error: 'Memory append failed' }),
+      event(9, { msg: 'request_failed', repo: undefined, repository: 'acme/secret', status: 500, error: 'Memory write failed' }),
       // A line naming no repository can still quote one, as the cron's own catch-up error does.
       event(8, { msg: 'reconciler_catch_up_error', ...noRepo, error: 'Error: listing pull requests of acme/secret failed with 502' }),
       event(7, { msg: 'coordinator_start_error', ...noRepo, pr: 7, work_id: 4, error: 'Error: acme/secret' }),
