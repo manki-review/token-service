@@ -121,20 +121,17 @@ export function hasBotMention(body: string): boolean {
   return BOT_MENTION_PATTERN.test(body.toLowerCase());
 }
 
-function textAfterMentions(body: string): string | null {
-  const lower = body.toLowerCase();
-  if (!BOT_MENTION_PATTERN.test(lower)) return null;
-  return lower.replace(new RegExp(BOT_MENTION_PATTERN.source, 'g'), '');
-}
-
+/** The words of a memory command can include "review" without asking for a review. */
 export function isReviewRequest(body: string): boolean {
-  const rest = textAfterMentions(body);
-  return rest !== null && /\breview\b/.test(rest);
+  if (!hasBotMention(body)) return false;
+  const command = parseCommandType(body);
+  if (command === 'remember' || command === 'forget') return false;
+  const rest = body.toLowerCase().replace(new RegExp(BOT_MENTION_PATTERN.source, 'g'), '');
+  return /\breview\b/.test(rest);
 }
 
 export function isBotMentionNonReview(body: string): boolean {
-  const rest = textAfterMentions(body);
-  return rest !== null && !/\breview\b/.test(rest);
+  return hasBotMention(body) && !isReviewRequest(body);
 }
 
 /** Returns the type of the first command in `body`. A command quoted in inline code or a code block is text. */
