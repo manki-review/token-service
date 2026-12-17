@@ -96,12 +96,12 @@ export function retryAfter(body: string): number | undefined {
 export const HELP_REPLY = [
   '| Command | What it does |',
   '|---|---|',
-  '| `/manki review` | Reviews the head commit unless Manki\'s newest review of it is complete. Tick the review box in the settings block to review it again |',
+  '| `/manki review` | Reviews the head commit unless Manki\'s newest review of it is complete, and otherwise checks whether it can approve. Tick the review box in the settings block to review it again |',
   '| `/manki explain [topic]` | Explains something about this PR |',
   '| `/manki check` | Checks for open blocking threads and approves when there are none |',
   '| `/manki dismiss [finding]` | Dismisses a finding |',
-  '| `/manki remember <instruction>` | Stores an instruction for future reviews |',
-  '| `/manki forget <text>` | Removes a learning or suppression |',
+  '| `/manki remember <fact>` | Saves a fact reviewers should know, tied to the lines or file of its review thread or to the code it names. Needs write access |',
+  '| `/manki forget <id>` | Removes the memory entry with that id. Needs write access |',
   '| `/manki allow @<login>` | Lets an account without write access use Manki in this repository. Needs the `maintain` or `admin` role |',
   '| `/manki disallow @<login>` | Takes that back. Needs the `maintain` or `admin` role |',
   '| `/manki allowed` | Lists the accounts allowed to use Manki here, for anyone with write access or on that list |',
@@ -121,20 +121,17 @@ export function hasBotMention(body: string): boolean {
   return BOT_MENTION_PATTERN.test(body.toLowerCase());
 }
 
-function textAfterMentions(body: string): string | null {
-  const lower = body.toLowerCase();
-  if (!BOT_MENTION_PATTERN.test(lower)) return null;
-  return lower.replace(new RegExp(BOT_MENTION_PATTERN.source, 'g'), '');
-}
-
+/** The words of a memory command can include "review" without asking for a review. */
 export function isReviewRequest(body: string): boolean {
-  const rest = textAfterMentions(body);
-  return rest !== null && /\breview\b/.test(rest);
+  if (!hasBotMention(body)) return false;
+  const command = parseCommandType(body);
+  if (command === 'remember' || command === 'forget') return false;
+  const rest = body.toLowerCase().replace(new RegExp(BOT_MENTION_PATTERN.source, 'g'), '');
+  return /\breview\b/.test(rest);
 }
 
 export function isBotMentionNonReview(body: string): boolean {
-  const rest = textAfterMentions(body);
-  return rest !== null && !/\breview\b/.test(rest);
+  return hasBotMention(body) && !isReviewRequest(body);
 }
 
 /** Returns the type of the first command in `body`. A command quoted in inline code or a code block is text. */

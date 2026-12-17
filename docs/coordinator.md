@@ -121,6 +121,8 @@ A PR marked ready (`pull_request.ready_for_review`) queues a review like a push,
 
 ## Decisions without a run
 
+In a PR conversation or on an issue, `/manki remember` and `/manki forget` remain commands even if their arguments include the word "review". For example, `/manki remember we review migrations by hand` goes to the Action as a memory command.
+
 Some decisions need no model, so the coordinator makes them without a run:
 
 - **Help.** `/manki help` on a PR, in a comment or a review comment, is answered by the coordinator itself with Manki's command table and a thumbs-up on the command. It has its own lane, so it never waits behind a run. Its token holds only `issues: write` and `pull_requests: write` on the one repository. A reply that fails to post is retried with the start backoff.

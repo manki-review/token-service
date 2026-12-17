@@ -169,6 +169,9 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
   ['an allow quoted in code', 'issue_comment', issueCommentEvent('@manki what does `/manki allow @bob` do?'), 'chat:comment'],
   ['an edit that keeps an allow', 'issue_comment', issueCommentEvent('/manki allow @bob, thanks', { action: 'edited', previousBody: '/manki allow @bob' }), 'ignore'],
   ['an edit that allows another account', 'issue_comment', issueCommentEvent('/manki allow @carol', { action: 'edited', previousBody: '/manki allow @bob' }), 'help:access'],
+  ['a fact about review', 'issue_comment', issueCommentEvent('/manki remember we review migrations by hand'), 'chat:comment'],
+  ['a forget with review in the reason', 'issue_comment', issueCommentEvent('@manki-review forget 7, the review changed'), 'chat:comment'],
+  ['a quoted memory command in a review request', 'issue_comment', issueCommentEvent('@manki review the `/manki remember` change'), 'state:review'],
   ['a remember', 'issue_comment', issueCommentEvent('@manki remember we use tabs'), 'chat:comment'],
   ['a forget', 'issue_comment', issueCommentEvent('@manki-review forget tabs'), 'chat:comment'],
   ['a check quoted in code', 'issue_comment', issueCommentEvent('@manki what does `@manki check` do?'), 'chat:comment'],
@@ -206,6 +209,7 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
 
   // issue_comment on an issue
   ['a mention on an issue', 'issue_comment', issueCommentEvent('@manki help', { onIssue: true }), 'chat:issue'],
+  ['a fact about review on an issue', 'issue_comment', issueCommentEvent('/Manki remember we review migrations by hand', { onIssue: true }), 'chat:issue'],
   ['a remember on an issue', 'issue_comment', issueCommentEvent('@manki remember tabs', { onIssue: true }), 'chat:issue'],
   ['a review request on an issue', 'issue_comment', issueCommentEvent('@manki review', { onIssue: true }), 'ignore'],
   ['a Manki comment on an issue', 'issue_comment', issueCommentEvent('<!-- manki-bot --> @manki help', { onIssue: true }), 'ignore'],
