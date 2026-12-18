@@ -87,7 +87,7 @@ export type MintResult =
 
 /** The `token_minted` audit line of a minted token. `run_id` and `check_run_id` come from the requesting workflow's OIDC token. */
 export interface TokenAudit {
-  purpose: 'review' | 'coordinator' | 'reconciler' | 'run_check' | 'resolve' | 'writer_check';
+  purpose: 'review' | 'coordinator' | 'reconciler' | 'run_check' | 'resolve' | 'writer_check' | 'weekly_stats';
   repository_id: number;
   repository: string;
   installation_id: number;

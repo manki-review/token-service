@@ -297,3 +297,68 @@ describe('/memory access', () => {
     expect(await call('read', { pr: 0 })).toEqual({ status: 400, body: { error: 'pr must be a positive integer' } });
   });
 });
+
+describe('/weekly-stats', () => {
+  const reporter = 'manki-review/manki';
+  const service = 'manki-review/token-service';
+  const claims = {
+    repository_id: '1190216666', repository_owner_id: '270828077', event_name: 'schedule',
+    workflow_ref: `${reporter}/.github/workflows/review-stats.yml@refs/heads/main`,
+  };
+  const body = { owner: OWNER, repo: REPO, target: service, prs: [7, 9] };
+  const report = async (change = {}, identity = {}) => postToken({
+    path: '/weekly-stats', token: await oidcToken({ claims: { ...claims, ...identity } }), body: { ...body, ...change },
+  });
+
+  it('reads only the selected PRs and the weekly counts of each public target, including a replaced row', async () => {
+    const requests = stubGitHub({ api: {
+      [`GET /repos/${service}/installation`]: { body: { id: 123 } },
+      'POST /app/installations/123/access_tokens': { body: { token: 'ghs_service', expires_at: '2026-11-05T13:00:00Z', permissions: { metadata: 'read' } } },
+      'GET /repositories/1202459902': { body: { full_name: service, visibility: 'public' } },
+      'GET /repositories/1190216666': { body: { full_name: reporter, visibility: 'public' } },
+    } });
+    const options = { claims: { repository: service, repository_id: '1202459902', workflow_ref: `${service}/.github/workflows/manki.yml@refs/heads/main` } };
+    for (const row of [{ pr: 7, rounds: 1 }, { pr: 7, rounds: 3 }, { pr: 8, rounds: 1 }]) {
+      const response = await call('fix-rate/append', { repo: 'token-service', pr: row.pr, row }, options);
+      expect(response.status).toBe(200);
+    }
+    expect((await call('write', { repo: 'token-service', entry: FACT }, options)).status).toBe(200);
+    const stats = (await call('stats', { repo: 'token-service' }, options)).body;
+    requests.length = 0;
+    const result = await report();
+    expect(result.status).toBe(200);
+    // The exact reply also shows that the job gets no token.
+    expect(await result.json()).toEqual({ rows: [{ pr: 7, rounds: 3 }], stats });
+    const mints = requests.filter((request) => request.url.endsWith('/access_tokens'));
+    expect(await Promise.all(mints.map((request) => request.json()))).toEqual([{ permissions: { metadata: 'read' }, repository_ids: [1202459902] }]);
+    const lookups = requests.filter((request) => request.url.endsWith('/repositories/1202459902'));
+    expect(lookups.map((request) => request.headers.get('Authorization'))).toEqual(['Bearer ghs_service']);
+    expect(logged(log, 'token_minted').filter((line) => line.purpose === 'weekly_stats')).toMatchObject([
+      { repository: service, repository_id: 1202459902, installation_id: 123, permissions: { metadata: 'read' } },
+    ]);
+    const own = await report({ target: reporter }, { event_name: 'workflow_dispatch' });
+    expect(await own.json()).toMatchObject({ rows: [], stats: { fix_rate_rows: 0 } });
+  });
+
+  it('refuses other callers and targets and grants no access to the memory endpoints', async () => {
+    for (const identity of [
+      { repository_id: '1' }, { repository_owner_id: '2' }, { repository_visibility: 'private' },
+      { event_name: 'pull_request' }, { ref: 'refs/heads/topic' }, { workflow_ref: claims.workflow_ref.replace('main', 'topic') },
+      { workflow_ref: claims.workflow_ref.replace('review-stats', 'manki') }, { job_workflow_ref: 'another' },
+    ]) expect((await report({}, identity)).status).toBe(403);
+    expect((await report({ target: 'manki-review/other' })).status).toBe(403);
+    for (const prs of [undefined, [0], ['7'], Array(41).fill(7)]) expect((await report({ prs })).status).toBe(400);
+    for (const operation of ['read', 'write', 'fix-rate/read', 'fix-rate/append', 'stats']) {
+      expect((await call(operation, {}, { claims })).status).toBe(403);
+    }
+    stubGitHub({ repository: { body: { full_name: reporter, visibility: 'private' } } });
+    expect((await report({ target: reporter })).status).toBe(403);
+    for (const failing of [{ repository: { status: 503 } }, { accessToken: { status: 503 } }]) {
+      stubGitHub(failing);
+      expect((await report({ target: reporter })).status).toBe(500);
+    }
+    stubGitHub({ repository: { body: { full_name: reporter, visibility: 'public' } } });
+    await call('fix-rate/append', { pr: 7, row: { pr: 9 } }, { claims: { repository_id: claims.repository_id } });
+    expect((await report({ target: reporter })).status).toBe(500);
+  });
+});

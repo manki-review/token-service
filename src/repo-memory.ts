@@ -310,6 +310,14 @@ export class RepoMemory extends DurableObject<Env> {
     return this.sql.exec<{ row: string }>('SELECT row FROM fix_rate ORDER BY recorded_at DESC, pr DESC LIMIT ?', limit).toArray().map((row) => row.row);
   }
 
+  /** Read exactly the report's PRs, even when retries have changed the order of the newest rows. */
+  weeklyStats(prs: number[]): { rows: { pr: number; row: string }[]; stats: MemoryStats } {
+    const rows = this.sql.exec<{ pr: number; row: string }>(
+      'SELECT pr, row FROM fix_rate WHERE pr IN (SELECT value FROM json_each(?))', JSON.stringify(prs),
+    ).toArray();
+    return { rows, stats: this.stats(7) };
+  }
+
   /** Returns the entries stored by kind and status, the fix-rate rows, and what happened to entries in the last `days` days. */
   stats(days: number): MemoryStats {
     const now = Date.now();

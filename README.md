@@ -111,7 +111,7 @@ sequenceDiagram
 
 ## Endpoints
 
-Every endpoint except `/webhook` takes the run's [GitHub OIDC token](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect) as the bearer token and answers only the run a coordinator dispatched.
+Every endpoint except `/webhook` takes the run's [GitHub OIDC token](https://docs.github.com/en/actions/security-for-github-actions/security-hardening-your-deployments/about-security-hardening-with-openid-connect) as the bearer token. Only the weekly statistics endpoint accepts a workflow outside the runs a coordinator dispatched.
 
 | Endpoint | Called by | Does | Reference |
 |---|---|---|---|
@@ -126,12 +126,13 @@ Every endpoint except `/webhook` takes the run's [GitHub OIDC token](https://doc
 | `POST /memory/use` | Run of a public repository | Counts uses and moves scores of entries in one write | [memory](docs/memory.md#entries) |
 | `POST /memory/fix-rate/append`, `/memory/fix-rate/read` | Run of a public repository | Records a merged PR's fix-rate row, returns the newest rows | [memory](docs/memory.md#fix-rate-and-statistics) |
 | `POST /memory/stats` | Run of a public repository | Returns the counts of the weekly statistics | [memory](docs/memory.md#fix-rate-and-statistics) |
+| `POST /weekly-stats` | Manki’s weekly report | Reads selected fix-rate rows and seven days of counts for two public repositories | [weekly report](docs/memory.md#weekly-report) |
 
 ## Security model
 
 The Worker holds the App's private key, so the runs never do. What a run can reach:
 
-- **Only the dispatched run gets anything.** A workflow of an allowed repository that the coordinator did not start, such as a `pull_request` or branch workflow, gets `403`.
+- **Only the dispatched run gets review access.** Other workflows get `403`. The separate read-only `/weekly-stats` endpoint checks the reporting workflow on `main` and pins both target repository ids.
 - **Only its own repository.** Every token covers the one repository in the OIDC `repository_id` claim, and every coordinator is named from that claim, never from the request body.
 - **No push.** `contents` is capped at `read` and `actions` at `read`. The writes that need more, such as resolving a thread, happen inside the Worker with a token minted for that call alone.
 - **Outsiders pay only their own share.** Webhooks are accepted only for listed accounts, deliveries are deduplicated for 7 days, and comments from people without write access are capped per installation.
@@ -168,6 +169,7 @@ npm run deploy     # deploy by hand, outside the workflow
 | `src/reconciler.ts` | `Reconciler`: redelivery and catch-up |
 | `src/oidc.ts`, `src/run-check.ts`, `src/app-jwt.ts`, `src/github.ts`, `src/permissions.ts` | OIDC checks, the dispatched-run check and token minting |
 | `src/state.ts`, `src/resolve.ts`, `src/memory.ts`, `src/access.ts` | `/state`, `/resolve`, `/memory` and `/access` |
+| `src/weekly-stats.ts` | Weekly report access and target checks |
 | `src/repo-memory.ts` | `RepoMemory`: memory entries, fix-rate rows and the daily clean-up |
 | `scripts/log-watch/` | The hourly log watch |
 

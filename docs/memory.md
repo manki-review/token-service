@@ -2,9 +2,9 @@
 
 Each public repository's review memory lives in a `RepoMemory` Durable Object with SQLite storage, one per repository. The object holds the memory entries and the fix-rate rows of merged pull requests. The Worker only stores, filters and cleans up: ranking and selection run in the Manki Action, which has no CPU limit per request.
 
-**One object per repository.** The object is named by the OIDC `repository_id` claim, never by the body, so a run can only read and write its own repository's memory. A renamed repository keeps its memory, and a repository deleted and created again under the same name starts empty. Each call runs its SQL without awaiting in between, so the writes of parallel runs never interleave.
+**One object per repository.** For `/memory/*`, the object is named by the OIDC `repository_id` claim, never by the body, so a run can only read and write its own repository's memory. A renamed repository keeps its memory, and a repository deleted and created again under the same name starts empty. Each call runs its SQL without awaiting in between, so the writes of parallel runs never interleave.
 
-**Identity.** Every endpoint takes the run's OIDC token as the bearer token and a JSON body with `owner`, `repo` and `pr`, the PR or issue number of the run. The token must be for that repository, from `workflow_dispatch`, from a workflow file of the repository on a branch, as for `/token`. The coordinator of `pr` must hold the token's `run_id` as dispatching or running, from that workflow file, on the default branch. Otherwise the answer is `403` with `Only the run Manki dispatched may use memory: <reason>` and a `memory_refused` log line, before the Worker touches the store.
+**Identity.** Every `/memory/*` endpoint takes the run's OIDC token as the bearer token and a JSON body with `owner`, `repo` and `pr`, the PR or issue number of the run. The token must be for that repository, from `workflow_dispatch`, from a workflow file of the repository on a branch, as for `/token`. The coordinator of `pr` must hold the token's `run_id` as dispatching or running, from that workflow file, on the default branch. Otherwise the answer is `403` with `Only the run Manki dispatched may use memory: <reason>` and a `memory_refused` log line, before the Worker touches the store.
 
 **Public repositories only.** The service's operator keeps what the store holds, so a private repository never uses it. A token whose `repository_visibility` claim is not `public`, such as `private`, `internal` or a missing claim, gets `403` with `Only a public repository may use memory: repository visibility is <visibility>` and a `memory_refused` log line. This check comes before the dispatched-run check. A private repository keeps its memory in a memory repository of its own through the Action's `memory.repo`.
 
@@ -79,6 +79,14 @@ When it retired or removed anything, it logs `memory_cleanup` with the repositor
 
 `activity` counts, by kind, the entries `written`, `merged`, `moved`, `retired` and `removed` by runs, `used` (hits), and `expired`, `capped` and `purged` by the clean-up. An action with no count is left out.
 
+## Weekly report
+
+`POST /weekly-stats` takes `{ owner: "manki-review", repo: "manki", target, prs }` with the reporting workflow's OIDC bearer token. It checks the same signature, audience, account rate limit and installation as other workflow requests. Only a scheduled or manually dispatched run of `manki-review/manki/.github/workflows/review-stats.yml` on `refs/heads/main` qualifies. The caller must be public and match the pinned repository and owner ids. A different reusable workflow cannot use that identity.
+
+`target` can be `manki-review/manki` or `manki-review/token-service`. The Worker checks the App installation and looks up the pinned repository id on GitHub to verify the public name and visibility. It does so with a `metadata: read` token for that repository alone, which stays inside the Worker. An unapproved caller or target gets `403`. A failed token mint, lookup or store read fails the request. The job gets no installation token, memory entries or write access. All `/memory/*` calls still require the dispatched review run.
+
+`prs` holds up to 40 positive PR numbers. The response `{ rows, stats }` contains only stored fix-rate rows for those numbers, plus the same counts as `/memory/stats` with seven days. A missing row is normal for a PR reviewed before the store started. A row naming a different PR from its storage key fails the read.
+
 ## Errors
 
-Every endpoint answers `400` for a body without a positive integer `pr` or with a field that breaks its rule, `413` for a body over 1 MiB (also without `Content-Length`, and for `/token` and `/state` too), `429` when the account is over its share of requests (`ACCOUNT_RATE_LIMIT`, shared with `/token` and `/state`), `404` when the App is not installed on the requesting repository, and `500` with `{ error, request_id }` when the store fails. The details go to a `request_failed` log line under that request id.
+Every `/memory/*` endpoint answers `400` for a body without a positive integer `pr` or with a field that breaks its rule, `413` for a body over 1 MiB (also without `Content-Length`, and for `/token` and `/state` too), `429` when the account is over its share of requests (`ACCOUNT_RATE_LIMIT`, shared with `/token` and `/state`), `404` when the App is not installed on the requesting repository, and `500` with `{ error, request_id }` when the store fails. The details go to a `request_failed` log line under that request id.

@@ -20,7 +20,7 @@ Every minted token logs one JSON line with `msg: token_minted`, never the token 
 
 | Field | Value |
 |---|---|
-| `purpose` | `review` for `/token`, `run_check` for the run check of `/token` and `/resolve`, `resolve` for `/resolve`, `coordinator`, `reconciler` or `writer_check` for the Worker's own calls |
+| `purpose` | `review` for `/token`, `run_check` for the run check of `/token` and `/resolve`, `resolve` for `/resolve`, `weekly_stats` for the target check of `/weekly-stats`, `coordinator`, `reconciler` or `writer_check` for the Worker's own calls |
 | `repository_id`, `repository` | The repository the token is for |
 | `installation_id` | The App installation the token comes from |
 | `permissions` | The permissions GitHub reports for the token |

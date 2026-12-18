@@ -11,6 +11,7 @@ import { handleResolve } from './resolve';
 import { checkDispatchedRun } from './run-check';
 import { handleState } from './state';
 import { handleWebhook } from './webhook';
+import { handleWeeklyStats } from './weekly-stats';
 
 export { PrCoordinator } from './coordinator';
 export { InstallationLimiter } from './limiter';
@@ -48,6 +49,7 @@ export default {
     }
     if (url.pathname === '/resolve') return handleResolve(request, env);
     if (url.pathname === '/access') return handleAccess(request, env);
+    if (url.pathname === '/weekly-stats') return handleWeeklyStats(request, env);
     const memory = url.pathname.match(MEMORY_PATH);
     if (memory) return handleMemory(request, env, memory[1] as MemoryOperation);
     if (url.pathname !== '/token') {
