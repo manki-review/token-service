@@ -1576,12 +1576,13 @@ export class PrCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Whether the sender of a comment or submitted review item has write access, as Manki requires of anyone who starts
-   * it from a comment, or is on the repository's allow list. Only a sender not known as a writer is looked up. Other
-   * items need no check.
+   * Whether the sender of a comment, submitted review or thread item has write access, as Manki requires of anyone who
+   * starts it from a comment, or is on the repository's allow list. Only a sender not known as a writer is looked up.
+   * Other items need no check.
    */
   private async senderMayAsk(item: WorkRow): Promise<boolean> {
     const asked = item.event.startsWith('issue_comment.') || item.event.startsWith('pull_request_review_comment.')
+      || item.event.startsWith('pull_request_review_thread.')
       || item.event === 'pull_request_review.submitted' || item.event === 'pull_request_review.edited';
     if (item.writer || !asked) return true;
     if (!item.sender) return false;
