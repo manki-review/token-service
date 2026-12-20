@@ -82,8 +82,8 @@ export interface Work {
   /** The user id of `sender`, when the payload names it. The allow list knows an account by this id. */
   senderId?: number;
   /**
-   * Whether a repository user caused the work. Only a comment or a review can come from someone else, and only a
-   * trusted comment may merge with a push review.
+   * Whether a repository user caused the work. Only a comment, a review or a thread change on a PR from a fork can come
+   * from someone else, and only a trusted comment may merge with a push review.
    */
   trusted: boolean;
   /**
@@ -104,7 +104,7 @@ export interface Work {
   writer: boolean;
   /**
    * Whether the sender's write access must be looked up before `writer` holds. Set for a comment or review its sender
-   * wrote, unless the author's `author_association` settles it.
+   * wrote, unless the author's `author_association` settles it, and for a thread change on a PR from a fork.
    */
   checkWriter?: boolean;
   /** For a review, what the settings boxes asked of it. */
@@ -210,8 +210,8 @@ const REPO_USER_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'
 
 /**
  * Whether a repository user caused the event, as Manki's `isLLMAccessAllowed` decides it: the comment's or review's
- * author is one, or the sender wrote the pull request or issue. Any other event came from a repository user: a push
- * takes write access, and only the PR author or a writer can resolve a thread.
+ * author is one, or the sender wrote the pull request or issue. Any other event counts as a repository user's, except a
+ * thread change on a PR from a fork, which `work` leaves to the sender's lookup.
  */
 function isTrusted(payload: WebhookPayload): boolean {
   const authored = payload.comment ?? payload.review;
@@ -251,10 +251,12 @@ function isOwnCommand(payload: WebhookPayload): boolean {
 }
 
 function work(lane: Lane, kind: WorkKind, payload: WebhookPayload, event: string, objectId: number | null = null): Work {
-  // A fork head is routed only for its notice, which sets `writer` itself. So a push and a thread resolution, which
-  // only a writer or the PR's author can make, both take write access. So does dismissing a review.
-  const byEvent = event === 'pull_request' || event === 'pull_request_review_thread'
-    || (event === 'pull_request_review' && payload.action === 'dismissed');
+  const resolution = event === 'pull_request_review_thread';
+  // Only a writer or the PR's author can resolve a thread. On a fork PR the author may lack write access, so the sender
+  // is looked up there. A push to a branch of the repository and dismissing a review take write access, and the notice
+  // of a fork PR sets `writer` itself.
+  const unproven = resolution && isForkHead(payload);
+  const byEvent = event === 'pull_request' || resolution || (event === 'pull_request_review' && payload.action === 'dismissed');
   return {
     lane,
     kind,
@@ -263,9 +265,9 @@ function work(lane: Lane, kind: WorkKind, payload: WebhookPayload, event: string
     objectId,
     sender: payload.sender?.login ?? '',
     ...(Number.isSafeInteger(payload.sender?.id) && { senderId: payload.sender?.id }),
-    trusted: isTrusted(payload),
+    trusted: !unproven && isTrusted(payload),
     acknowledge: isOwnCommand(payload),
-    ...(byEvent ? { writer: true, checkWriter: false } : authorWriter(payload)),
+    ...(byEvent ? { writer: !unproven, checkWriter: unproven } : authorWriter(payload)),
   };
 }
 
@@ -309,9 +311,7 @@ export function routeDelivery(event: string, payload: WebhookPayload, now = Date
   if ((event === 'issue_comment' || event === 'pull_request_review_comment') && now - commentAt > STALE_COMMENT_MS) {
     return ignore('comment is over 6 hours old');
   }
-  if (payload.pull_request && isForkHead(payload)) {
-    return event === 'pull_request' ? routeForkPullRequest(target, payload) : ignore('head is on a fork');
-  }
+  if (event === 'pull_request' && isForkHead(payload)) return routeForkPullRequest(target, payload);
 
   switch (event) {
     case 'pull_request':
@@ -367,7 +367,6 @@ function routeReviewBoxTick(target: Target, payload: WebhookPayload, now: number
   // A review names only when it was submitted, so the edit's time is when its delivery arrived.
   const tick = boxTick(payload, 'pull_request_review', payload.review?.id ?? null, payload.review?.body ?? '', 'thread', now);
   if (!tick) return ignore('no box ticked');
-  if (isForkHead(payload)) return ignore('head is on a fork');
   const nodeId = payload.review?.node_id;
   if (!nodeId) return ignore('review lacks its node id');
   // GitHub names the review's author as the sender, so neither its login nor its id is the editor's.

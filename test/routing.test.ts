@@ -65,6 +65,8 @@ function verdict(route: Route): string {
   }
 }
 
+const FORK = { head: forkPullRequestEvent('x').pull_request?.head };
+
 const cases: Array<[string, string, WebhookPayload, string]> = [
   // pull_request
   ['a push', 'pull_request', pullRequestEvent('synchronize'), 'state:review'],
@@ -105,15 +107,15 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
   ['an unticked issue box in Manki\'s review', 'pull_request_review', reviewEdit(FINDING_COMMENT, TICKED_FINDING), 'ignore'],
   ['a Manki review edit without the earlier body', 'pull_request_review', reviewEdit(TICKED_FINDING), 'ignore'],
   ['a ticked box in Manki\'s review without its node id', 'pull_request_review', reviewEdit(TICKED_FINDING, FINDING_COMMENT, { node_id: undefined }), 'ignore'],
-  ['a ticked box in Manki\'s review on a fork PR', 'pull_request_review', { ...reviewEdit(TICKED_FINDING, FINDING_COMMENT), pull_request: forkPullRequestEvent('x').pull_request }, 'ignore'],
+  ['a ticked box in Manki\'s review on a fork PR', 'pull_request_review', { ...reviewEdit(TICKED_FINDING, FINDING_COMMENT), pull_request: forkPullRequestEvent('x').pull_request }, 'state:thread'],
   ['a ticked Review again box in Manki\'s review', 'pull_request_review', reviewEdit(ticked(AGAIN), AGAIN), 'settings:settings'],
   ['a ticked Check approval box in Manki\'s review', 'pull_request_review', reviewEdit(ticked(CHECK), CHECK), 'state:thread'],
   ['an unticked Review again box in Manki\'s review', 'pull_request_review', reviewEdit(AGAIN, ticked(AGAIN)), 'ignore'],
   ['an edit of Manki\'s review that names a command and ticks no box', 'pull_request_review', reviewEdit(`${AGAIN}\nmore`, AGAIN), 'ignore'],
-  ['a ticked message box in Manki\'s review on a fork PR', 'pull_request_review', { ...reviewEdit(ticked(AGAIN), AGAIN), pull_request: forkPullRequestEvent('x').pull_request }, 'ignore'],
+  ['a ticked message box in Manki\'s review on a fork PR', 'pull_request_review', { ...reviewEdit(ticked(AGAIN), AGAIN), pull_request: forkPullRequestEvent('x').pull_request }, 'settings:settings'],
   ['a review by a bot', 'pull_request_review', reviewEvent('submitted', { user: MANKI_AUTHOR }), 'ignore'],
   ['a review on a stale commit', 'pull_request_review', reviewEvent('submitted', { commit_id: 'b'.repeat(40) }), 'ignore'],
-  ['a review on a fork PR', 'pull_request_review', { ...reviewEvent('submitted'), pull_request: forkPullRequestEvent('x').pull_request }, 'ignore'],
+  ['a review on a fork PR', 'pull_request_review', { ...reviewEvent('submitted'), pull_request: forkPullRequestEvent('x').pull_request }, 'state:review_state'],
 
   // pull_request_review_thread
   ['a resolved thread', 'pull_request_review_thread', reviewThreadEvent('resolved'), 'state:review_state'],
@@ -121,7 +123,7 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
   ['another thread action', 'pull_request_review_thread', reviewThreadEvent('created'), 'ignore'],
   ['a thread resolved by a bot', 'pull_request_review_thread', reviewThreadEvent('resolved', {}, BOT_SENDER), 'ignore'],
   ['a thread resolved by the Manki App', 'pull_request_review_thread', reviewThreadEvent('resolved', {}, { login: 'manki-review[bot]', type: 'Bot' }), 'ignore'],
-  ['a thread on a fork PR', 'pull_request_review_thread', reviewThreadEvent('resolved', { head: { sha: HEAD_SHA, repo: { full_name: 'mallory/manki' } } }), 'ignore'],
+  ['a thread on a fork PR', 'pull_request_review_thread', reviewThreadEvent('resolved', FORK), 'state:review_state'],
   ['a thread on a closed PR', 'pull_request_review_thread', reviewThreadEvent('resolved', { state: 'closed' }), 'ignore'],
   ['a thread on a PR without a state', 'pull_request_review_thread', reviewThreadEvent('resolved', { state: undefined }), 'ignore'],
 
@@ -149,7 +151,7 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
   ['an unticked Forget box in Manki\'s thread answer that names the command', 'pull_request_review_comment', findingEdit(FORGET, ticked(FORGET)), 'ignore'],
   ['an edit of Manki\'s thread answer that names a command and ticks no box', 'pull_request_review_comment', findingEdit(`${FORGET}\nmore`, FORGET), 'ignore'],
   ['a ticked Dismiss box in a copy by someone else', 'pull_request_review_comment', findingEdit(TICKED_DISMISS, DISMISS, { login: 'mallory', type: 'User' }), 'ignore'],
-  ['a review comment on a fork PR', 'pull_request_review_comment', reviewCommentEvent('@manki hi', {}, 'created', { head: { sha: HEAD_SHA, repo: { full_name: 'mallory/manki' } } }), 'ignore'],
+  ['a review comment on a fork PR', 'pull_request_review_comment', reviewCommentEvent('@manki hi', {}, 'created', FORK), 'state:thread'],
 
   // issue_comment on a PR
   ['a review request', 'issue_comment', issueCommentEvent('@manki review'), 'state:review'],
@@ -274,6 +276,7 @@ describe('routeDelivery', () => {
     ['a review by an outsider', 'pull_request_review', reviewEvent('submitted', { author_association: 'NONE' }), false],
     ['a review by the PR author', 'pull_request_review', reviewEvent('submitted', { author_association: 'NONE' }, { user: { login: 'alice', type: 'User' } }), true],
     ['a resolved thread', 'pull_request_review_thread', reviewThreadEvent('resolved'), true],
+    ['a resolved thread on a fork PR', 'pull_request_review_thread', reviewThreadEvent('resolved', FORK), false],
     ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), false],
     ...['OWNER', 'MEMBER', 'COLLABORATOR', 'CONTRIBUTOR'].map((association): [string, string, WebhookPayload, boolean] =>
       [`a review request by a ${association}`, 'issue_comment', issueCommentEvent('@manki review', { association }), true]),
@@ -324,6 +327,10 @@ describe('routeDelivery', () => {
     ['an outsider\'s review', 'pull_request_review', reviewEvent('submitted', { author_association: 'NONE' }), false, true],
     ['a dismissed review', 'pull_request_review', reviewEvent('dismissed', { author_association: 'NONE' }), true, false],
     ['a push', 'pull_request', pullRequestEvent('synchronize'), true, false],
+    ['a resolved thread', 'pull_request_review_thread', reviewThreadEvent('resolved'), true, false],
+    // The author of a PR from a fork can resolve its threads without write access.
+    ['a resolved thread on a fork PR', 'pull_request_review_thread', reviewThreadEvent('resolved', FORK), false, true],
+    ['an outsider\'s thread reply on a fork PR', 'pull_request_review_comment', reviewCommentEvent('ok', { in_reply_to_id: 1, author_association: 'NONE' }, 'created', FORK), false, true],
     // Anyone can open a PR from a fork, so its notice passes the installation cap like an outsider's comment.
     ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), false, false],
     // The editor of Manki's comment is looked up, so a writer's tick counts as trusted work.

@@ -2663,6 +2663,47 @@ describe('PrCoordinator dispatch', () => {
     expect(github.mints).toContainEqual({ permissions: { metadata: 'read' }, repository_ids: [REPOSITORY_ID] });
   });
 
+  it('runs replies, thread changes and reviews on a PR from a fork for a writer, and none of them for its author without write access', async () => {
+    const pr = pullRequest();
+    const github = fakeGitHub(pr.number);
+    github.permissions = { frida: 'write' };
+    const from = (login: string) => {
+      const user = { login, type: 'User' };
+      const fork = { ...forkPullRequestEvent('x').pull_request, number: pr.number, state: 'open', user: { login: 'mallory', type: 'User' } };
+      const on = (payload: WebhookPayload): WebhookPayload => ({ ...payload, pull_request: fork, sender: user });
+      return [
+        ['pull_request_review_comment', on(reviewCommentEvent('Fixed', { in_reply_to_id: 1, user, author_association: 'NONE' }))],
+        ['pull_request_review_thread', on(reviewThreadEvent('resolved'))],
+        ['pull_request_review', on(reviewEvent('submitted', { user, author_association: 'NONE' }))],
+      ] as const;
+    };
+    const run = async (login: string, runId: number) => {
+      for (const [event, payload] of from(login)) {
+        await pr.send(event, payload);
+        await runDurableObjectAlarm(pr.stub);
+        await pr.stub.runCompleted(key(crypto.randomUUID()), runId, 'success');
+      }
+    };
+    await run('mallory', 9000);
+    expect(github.dispatches).toEqual([]);
+    expect((await workRows(pr.stub)).map((row) => [row.kind, row.status, row.note])).toEqual([
+      ['thread', 'skipped', 'commenter has no write access'],
+      ['review_state', 'skipped', 'commenter has no write access'],
+      ['review_state', 'skipped', 'commenter has no write access'],
+    ]);
+    expect(github.comments).toEqual([]);
+
+    const [[event, reply], [resolved, resolution]] = from('frida');
+    await pr.send(event, reply);
+    await runDurableObjectAlarm(pr.stub);
+    expect(github.dispatches.map(({ inputs }) => [inputs.event, inputs.action])).toEqual([['pull_request_review_comment', 'created']]);
+    // The outsider's thread change waits behind that run, and the writer's takes it over, so the check still runs.
+    for (const payload of [from('mallory')[1][1], resolution]) {
+      expect((await postWebhook({ event: resolved, payload })).status).toBe(202);
+    }
+    expect((await workRows(pr.stub)).at(-1)).toMatchObject({ kind: 'review_state', status: 'queued', sender: 'frida', writer: 1 });
+  });
+
   it('tries a command again when the allow list cannot be read, and posts no refusal for it', async () => {
     const pr = pullRequest();
     const github = Object.assign(fakeGitHub(pr.number), { accounts: { olga: { id: 61 } } as Record<string, { id: number }> });
