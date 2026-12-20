@@ -23,6 +23,8 @@ function pullRequest(overrides: Record<string, unknown> = {}) {
   return { number: PR_NUMBER, draft: false, merged: false, head: { sha: HEAD_SHA, repo: { full_name: `${OWNER}/${REPO}` } }, ...overrides };
 }
 
+/** The author of the PRs from a fork, who also sends their events. */
+export const FORK_AUTHOR = { login: 'mallory', id: 71, type: 'User' };
 const FORK_HEAD = { sha: HEAD_SHA, repo: { full_name: 'mallory/manki' } };
 
 export function pullRequestEvent(action: string, pr: Record<string, unknown> = {}, sender = HUMAN): WebhookPayload {
@@ -30,7 +32,7 @@ export function pullRequestEvent(action: string, pr: Record<string, unknown> = {
 }
 
 export function forkPullRequestEvent(action: string, pr: Record<string, unknown> = {}): WebhookPayload {
-  return pullRequestEvent(action, { head: FORK_HEAD, ...pr });
+  return pullRequestEvent(action, { head: FORK_HEAD, user: FORK_AUTHOR, ...pr }, FORK_AUTHOR);
 }
 
 export function reviewEvent(action: string, review: Record<string, unknown> = {}, pr: Record<string, unknown> = {}): WebhookPayload {

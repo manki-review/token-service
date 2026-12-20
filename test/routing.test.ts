@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { allowBox, REFUSAL_MARKER } from '../src/manki';
+import { allowBox, FORK_NOTICE_MARKER, REFUSAL_MARKER } from '../src/manki';
 import { routeDelivery, type Route, type WebhookPayload } from '../src/routing';
 import { INSTALLATION_ID, OWNER, OWNER_ID, REPO } from './helpers';
 import {
@@ -75,16 +75,16 @@ const cases: Array<[string, string, WebhookPayload, string]> = [
   ['a push to a draft, which the coordinator decides on', 'pull_request', pullRequestEvent('synchronize', { draft: true }), 'state:review'],
   ['a PR opened as a draft', 'pull_request', pullRequestEvent('opened', { draft: true }), 'state:review'],
   ['a PR converted to a draft', 'pull_request', pullRequestEvent('converted_to_draft', { draft: true }), 'ignore'],
-  ['a push to a fork PR', 'pull_request', forkPullRequestEvent('synchronize'), 'ignore'],
-  ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), 'help:fork_notice'],
-  ['a fork PR marked ready', 'pull_request', forkPullRequestEvent('ready_for_review'), 'help:fork_notice'],
-  ['a fork PR opened as a draft', 'pull_request', forkPullRequestEvent('opened', { draft: true }), 'ignore'],
-  ['an opened fork PR that does not say whether it is a draft', 'pull_request', forkPullRequestEvent('opened', { draft: undefined }), 'ignore'],
+  ['a push to a fork PR', 'pull_request', forkPullRequestEvent('synchronize'), 'state:review'],
+  ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), 'state:review'],
+  ['a fork PR marked ready', 'pull_request', forkPullRequestEvent('ready_for_review'), 'state:review'],
+  ['a fork PR opened as a draft', 'pull_request', forkPullRequestEvent('opened', { draft: true }), 'state:review'],
+  ['an opened fork PR that does not say whether it is a draft', 'pull_request', forkPullRequestEvent('opened', { draft: undefined }), 'state:review'],
   ['a bot\'s fork PR marked ready by a person', 'pull_request', forkPullRequestEvent('ready_for_review', { user: BOT_SENDER }), 'ignore'],
   ['a fork PR opened by a bot', 'pull_request', { ...forkPullRequestEvent('opened'), sender: BOT_SENDER }, 'ignore'],
-  ['an opened PR whose fork was deleted', 'pull_request', pullRequestEvent('opened', { head: { sha: HEAD_SHA, repo: null } }), 'help:fork_notice'],
+  ['an opened PR whose fork was deleted', 'pull_request', pullRequestEvent('opened', { head: { sha: HEAD_SHA, repo: null } }), 'state:review'],
   ['a PR marked ready by a bot', 'pull_request', pullRequestEvent('ready_for_review', {}, BOT_SENDER), 'state:bot_push'],
-  ['a push to a PR whose fork was deleted', 'pull_request', pullRequestEvent('synchronize', { head: { sha: HEAD_SHA, repo: null } }), 'ignore'],
+  ['a push to a PR whose fork was deleted', 'pull_request', pullRequestEvent('synchronize', { head: { sha: HEAD_SHA, repo: null } }), 'state:review'],
   ['a push by a bot', 'pull_request', pullRequestEvent('synchronize', {}, BOT_SENDER), 'state:bot_push'],
   ['a PR opened by a bot', 'pull_request', pullRequestEvent('opened', {}, BOT_SENDER), 'state:bot_push'],
   ['a push by the Manki App', 'pull_request', pullRequestEvent('synchronize', {}, { login: 'manki-review[bot]', type: 'User' }), 'state:bot_push'],
@@ -331,8 +331,9 @@ describe('routeDelivery', () => {
     // The author of a PR from a fork can resolve its threads without write access.
     ['a resolved thread on a fork PR', 'pull_request_review_thread', reviewThreadEvent('resolved', FORK), false, true],
     ['an outsider\'s thread reply on a fork PR', 'pull_request_review_comment', reviewCommentEvent('ok', { in_reply_to_id: 1, author_association: 'NONE' }, 'created', FORK), false, true],
-    // Anyone can open a PR from a fork, so its notice passes the installation cap like an outsider's comment.
-    ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), false, false],
+    // Anyone can open a PR from a fork and push to it, so the account behind the commit is looked up.
+    ['an opened fork PR', 'pull_request', forkPullRequestEvent('opened'), false, true],
+    ['a push to a fork PR', 'pull_request', forkPullRequestEvent('synchronize'), false, true],
     // The editor of Manki's comment is looked up, so a writer's tick counts as trusted work.
     ['a tick in Manki\'s finding', 'pull_request_review_comment', findingEdit(TICKED_FINDING, FINDING_COMMENT), false, true],
     ['a tick of a message box in Manki\'s comment', 'issue_comment', issueCommentEvent(ticked(CHECK), { action: 'edited', author: MANKI_AUTHOR, association: 'OWNER', previousBody: CHECK }), false, true],
@@ -341,6 +342,18 @@ describe('routeDelivery', () => {
   ])('marks %s as a writer or not, and whether to look the sender up', (_case, event, payload, writer, checkWriter) => {
     const route = routeDelivery(event, payload);
     expect(route.type === 'work' && { writer: route.work.writer, checkWriter: route.work.checkWriter }).toEqual({ writer, checkWriter });
+  });
+
+  it.each<[string, WebhookPayload, string, number | undefined, boolean]>([
+    ['the sender of a push', { ...forkPullRequestEvent('synchronize'), sender: { login: 'bob', id: 31, type: 'User' } }, 'bob', 31, true],
+    ['the author of an opened PR', forkPullRequestEvent('opened'), 'mallory', 71, true],
+    ['the author of a PR someone else marked ready', { ...forkPullRequestEvent('ready_for_review'), sender: { login: 'bob', id: 31, type: 'User' } }, 'mallory', 71, true],
+    ['nobody for a PR whose author is gone', forkPullRequestEvent('opened', { user: null }), '', undefined, true],
+    ['the sender of a push to a draft, which gets no notice', forkPullRequestEvent('synchronize', { draft: true }), 'mallory', 71, false],
+    ['the sender of a push to a PR that does not say whether it is a draft', forkPullRequestEvent('synchronize', { draft: undefined }), 'mallory', 71, false],
+  ])('looks up %s from a fork', (_case, payload, sender, senderId, told) => {
+    const route = routeDelivery('pull_request', payload);
+    expect(route.type === 'work' && [route.work.sender, route.work.senderId, route.work.forkPush]).toEqual([sender, senderId, { told }]);
   });
 
   it('leaves the sender of a tick in Manki\'s review to the editor lookup', () => {
@@ -366,14 +379,19 @@ describe('routeDelivery', () => {
     const tick = routeDelivery('issue_comment', issueCommentEvent(ticked(ALLOW), { action: 'edited', author: MANKI_AUTHOR, sender: bob, previousBody: ALLOW }));
     expect(tick.type === 'work' && tick.work).toMatchObject({
       lane: 'help', kind: 'access', objectId: COMMENT_ID, sender: 'bob', senderId: 31, writer: false, checkWriter: true, acknowledge: false, ticks: [{ box: 'allow', id: '31', login: 'bob' }],
-      inRefusal: true,
+      offered: true,
     });
     // The sender of a review edit is Manki, whose id is never the editor's.
     const review = routeDelivery('pull_request_review', { ...reviewEdit(TICKED_FINDING, FINDING_COMMENT), sender: { ...MANKI_AUTHOR, id: 5 } });
     expect(review.type === 'work' && review.work.senderId).toBeUndefined();
-    // Only the refusal reply holds an allow box that counts. A tick anywhere else is marked so, and is put back.
+    // The notice on a PR from a fork holds the box above its settings block.
+    const notice = `${allowBox(31, 'bob')}\n\n${FORK_NOTICE_MARKER}\n\n${SETTINGS_COMMENT}`;
+    expect(routeDelivery('issue_comment', issueCommentEvent(ticked(notice), { action: 'edited', author: MANKI_AUTHOR, sender: bob, previousBody: notice }))).toMatchObject({
+      type: 'work', work: { kind: 'access', ticks: [{ box: 'allow', id: '31', login: 'bob' }], offered: true },
+    });
+    // Only these two hold an allow box that counts. A tick anywhere else is marked so, and is put back.
     const elsewhere = ALLOW.replace(`\n${REFUSAL_MARKER}`, '');
-    const allowTicks = (route: Route) => route.type === 'work' && [route.work.kind, route.work.ticks, route.work.inRefusal];
+    const allowTicks = (route: Route) => route.type === 'work' && [route.work.kind, route.work.ticks, route.work.offered];
     expect([
       routeDelivery('issue_comment', issueCommentEvent(ticked(elsewhere), { action: 'edited', author: MANKI_AUTHOR, sender: bob, previousBody: elsewhere })),
       routeDelivery('pull_request_review', reviewEdit(ticked(ALLOW), ALLOW)),

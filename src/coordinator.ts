@@ -6,9 +6,9 @@ import {
 } from './github';
 import { log } from './log';
 import {
-  type AccessCommand, allowBox, REFUSAL_MARKER, autoReviewIsOn, type BaseConfig, BOT_LOGIN, boxLabels, type BoxChange, cancelledProgress, HELP_REPLY, isMankiGraphqlLogin, isRunningProgress, MANKI_COMMENT_MARKER,
+  type AccessCommand, allowBox, REFUSAL_MARKER, FORK_NOTICE_MARKER, autoReviewIsOn, type BaseConfig, BOT_LOGIN, boxLabels, type BoxChange, cancelledProgress, HELP_REPLY, isMankiGraphqlLogin, isRunningProgress, MANKI_COMMENT_MARKER,
   MANKI_LOGINS, matchSkipRule, type MessageTick, parseConfig, renderSettingsBlock, REVIEW_MODES, type ReviewMode, reviewsDrafts, setBoxes, settleMessageBoxes,
-  type SettingsBox, settingsHead, skipRulesOf, withDraftBoxes, withSettingsStatus,
+  type SettingsBox, settingsHead, skipRulesOf, withBoxes, withSettingsStatus,
 } from './manki';
 import { type OptIn, readOptIn, type Repository } from './opt-in';
 import type { Permissions } from './permissions';
@@ -85,17 +85,19 @@ const MERGEABILITY_RETRY_MS = [5_000, 15_000];
 const HEAD_PULLS_PAGE = 100;
 /** Marks the Worker's note that a review waits for a rebase. Manki removes it once a review posts. */
 export const CONFLICT_NOTE_MARKER = '<!-- manki-conflict-note -->';
-/** Marks the Worker's notice on a PR from a fork, so a PR that holds one gets no second. */
-const FORK_NOTICE_MARKER = '<!-- manki-fork-notice -->';
+const FORK_STATUS = 'no automatic review';
 /**
- * Returns the notice a PR from a fork gets once. It ends with a settings block as Manki writes one, so a tick of its
- * boxes is a settings edit like any other. It quotes nothing from the PR, whose text anyone can write, but the id of
- * its head commit `head`.
+ * Returns the notice a PR from a fork gets once, after a push by `pusher`, who has no write access. Without the pusher's
+ * user id it offers no allow box. It ends with a settings block as Manki writes one, so a tick of its boxes is a settings
+ * edit like any other. It quotes nothing from the PR, whose text anyone can write, but the id of its head commit `head`.
  */
-export function forkNotice(head: string): string {
-  const text = 'This pull request comes from a fork, so Manki does not review it automatically. Someone with write access to this repository '
-    + 'can start a review by ticking a box in the settings block below or by commenting `/manki review`, and has to do so again after each push.';
-  return `${text}\n\n${FORK_NOTICE_MARKER}\n\n${renderSettingsBlock(head, 'no automatic review', ['again', 'deeper'])}`;
+export function forkNotice(head: string, pusher: Account | null): string {
+  const text = 'This pull request comes from a fork, so Manki reviews only pushes by people with write access to this repository automatically. '
+    + 'Someone with write access can tick a box at the end of this comment, or comment `/manki review`, to review the current commit. '
+    + '**Review every push** reviews it now and again after each push to this pull request, whoever pushes.';
+  const allow = pusher && `A maintainer can tick the next box instead. Manki then reviews every push by \`@${pusher.login}\` in this repository, `
+    + `and also acts on their replies and commands.\n\n${allowBox(pusher.id, pusher.login)}`;
+  return [text, ...(allow ? [allow] : []), FORK_NOTICE_MARKER, renderSettingsBlock(head, FORK_STATUS, ['again', 'deeper', 'auto'])].join('\n\n');
 }
 const NOT_STARTED = new Set(['queued', 'requested', 'waiting', 'pending']);
 /** A larger `.manki.yml` is not parsed for skip rules, as it costs too much CPU in an alarm. */
@@ -192,9 +194,14 @@ interface PullRequestRead {
   mergeable?: boolean | null;
   mergeable_state?: string;
   labels?: Array<{ name: string }>;
-  user?: { login?: string; type?: string } | null;
+  user?: { login?: string; id?: number; type?: string } | null;
   head: { sha: string; ref: string; repo?: { id?: number } | null };
   base: { ref: string };
+}
+
+/** Whether the head of `pr` is on a fork, or was before the fork was deleted. */
+function isFork(pr: PullRequestRead, target: Target): boolean {
+  return pr.head.repo?.id !== target.repositoryId;
 }
 
 /** An entry of GitHub's list of the pull requests of a commit. */
@@ -266,7 +273,7 @@ export type ReceiveResult = { accepted: false; reason: string } | { accepted: tr
 /** The sticky settings boxes as a writer set them. */
 interface Settings {
   paused: boolean;
-  /** Whether Review every push is ticked on a draft. Left out until the box was offered, so Manki shows it only where it works. */
+  /** Whether Review every push is ticked on a draft or a PR from a fork. Left out until the box was offered, so Manki shows it only where it works. */
   auto?: boolean;
 }
 
@@ -326,7 +333,7 @@ interface SettingsEdit {
   at: number;
   changes: BoxChange[];
   ticks?: MessageTick[];
-  inRefusal?: boolean;
+  offered?: boolean;
 }
 
 const editOf = (row: WorkRow): SettingsEdit => JSON.parse(row.boxes ?? '{"at":0,"changes":[]}') as SettingsEdit;
@@ -648,7 +655,9 @@ export class PrCoordinator extends DurableObject<Env> {
   }
 
   /** Records a routed delivery and queues its work. A delivery whose id or body was seen before is refused. */
-  async receive(delivery: Delivery, route: Extract<Route, { type: 'work' | 'close' }>): Promise<ReceiveResult> {
+  async receive(delivery: Delivery, received: Extract<Route, { type: 'work' | 'close' }>): Promise<ReceiveResult> {
+    const route = received.type === 'work' ? this.decideForkPush(received) : received;
+    if (route === null) return { accepted: false, reason: 'head is on a fork' };
     // A close from before the PR's last reopen is a late redelivery, so it changes nothing. Both times are GitHub's. A
     // merge is never stale, since a merged PR cannot reopen.
     if (route.type === 'close' && !route.merged && route.at > 0 && this.hasState() && route.at < (this.getMeta<number>('reopened_at') ?? 0)) {
@@ -714,6 +723,18 @@ export class PrCoordinator extends DurableObject<Env> {
     log('coordinator_receive', { ...this.logFields(), delivery: delivery.id, ...result });
     if (result.accepted) await this.ctx.storage.setAlarm(now);
     return result;
+  }
+
+  /**
+   * Decides what a push to a PR from a fork by someone without write access becomes: a review while Review every push is
+   * ticked, the notice that it gets none, or null on a draft. Any other work stays as it is. Writes nothing.
+   */
+  private decideForkPush(route: Extract<Route, { type: 'work' }>): Extract<Route, { type: 'work' }> | null {
+    const { work } = route;
+    if (!work.forkPush || work.writer) return route;
+    // A writer ticked the box, so the push counts as theirs.
+    if (this.reported().settings.auto) return { ...route, work: { ...work, trusted: true, writer: true } };
+    return work.forkPush.told ? { ...route, work: { ...work, lane: 'help', kind: 'fork_notice' } } : null;
   }
 
   /**
@@ -867,7 +888,7 @@ export class PrCoordinator extends DurableObject<Env> {
       Number(work.acknowledge),
       work.modes?.length ? JSON.stringify(work.modes) : null,
       work.boxes || work.ticks
-        ? JSON.stringify({ at: work.editedAt ?? 0, changes: work.boxes ?? [], ...(work.ticks && { ticks: work.ticks }), ...(work.inRefusal !== undefined && { inRefusal: work.inRefusal }) } satisfies SettingsEdit)
+        ? JSON.stringify({ at: work.editedAt ?? 0, changes: work.boxes ?? [], ...(work.ticks && { ticks: work.ticks }), ...(work.offered !== undefined && { offered: work.offered }) } satisfies SettingsEdit)
         : null,
       work.access ? JSON.stringify(work.access) : null,
     ).one().id;
@@ -1285,7 +1306,7 @@ export class PrCoordinator extends DurableObject<Env> {
         return;
       }
       if (item.kind === 'fork_notice') {
-        await this.postNotice(item, { key: 'fork_notice', name: 'fork notice', marker: FORK_NOTICE_MARKER, text: forkNotice(item.head_sha ?? '') });
+        await this.showFork(item);
         return;
       }
       if (item.kind === 'draft_notice') {
@@ -1623,7 +1644,7 @@ export class PrCoordinator extends DurableObject<Env> {
           continue;
         }
         // Read before anything is stored, so a failed read leaves the whole tick to the retry.
-        const unreviewed = box === 'auto' && ticked ? await this.unreviewedDraft() : false;
+        const unreviewed = box === 'auto' && ticked ? await this.unreviewedPull() : null;
         this.setMeta(`${box}_at`, at);
         const state = this.reported();
         if ((state.settings[STICKY_BOXES[box]] ?? false) === ticked) continue;
@@ -1663,13 +1684,18 @@ export class PrCoordinator extends DurableObject<Env> {
     return `resumed, ${this.enqueue(work, item.delivery, Date.now())}`;
   }
 
-  /** Whether the PR is an open draft whose head has no review that ended, runs or waits. With `head`, that commit must be its head. */
-  private async unreviewedDraft(head?: string): Promise<boolean> {
+  /**
+   * Returns the PR when it is an open draft or an open PR from a fork, and its head has no review that ended, runs or
+   * waits. With `head`, that commit must be its head. Returns null otherwise.
+   */
+  private async unreviewedPull(head?: string): Promise<{ draft: boolean; fork: boolean; head: string; author: number | undefined } | null> {
     const target = await this.verifiedTarget();
     if (!target) throw new Error('the repository could not be read');
     const { pr } = await this.readPull(target);
     const { sha } = pr.head;
-    return pr.state === 'open' && pr.draft === true && sha === (head ?? sha) && this.reviewState(sha) === null && this.approvalCheckAfter(sha) === null;
+    const pull = { draft: pr.draft === true, fork: isFork(pr, target), head: sha, author: pr.user?.id };
+    const waits = pr.state === 'open' && sha === (head ?? sha) && this.reviewState(sha) === null && this.approvalCheckAfter(sha) === null;
+    return waits && (pull.draft || pull.fork) ? pull : null;
   }
 
   /**
@@ -1946,13 +1972,16 @@ export class PrCoordinator extends DurableObject<Env> {
       // No answer marker: a writer's later edit of the refused comment must still run it.
       await this.postAnswer(item, target, token, reply, false);
       this.setMeta('refused', [...(this.getMeta<string[]>('refused') ?? []), sender]);
-      // An allow tick counts only for an account this PR refused.
-      if (item.sender_id !== null) {
-        this.setMeta('refused_accounts', [...(this.getMeta<Account[]>('refused_accounts') ?? []), { id: item.sender_id, login: item.sender }]);
-      }
+      if (item.sender_id !== null) this.offerAllowBox({ id: item.sender_id, login: item.sender });
     } catch (error) {
       log('coordinator_refusal_reply_failed', { ...this.logFields(), work_id: item.id, sender: item.sender, error: String(error) });
     }
+  }
+
+  /** Records that this PR offers the box that allows `account`. An allow tick counts only for such an account. */
+  private offerAllowBox(account: Account): void {
+    const offered = this.getMeta<Account[]>('refused_accounts') ?? [];
+    if (!offered.some(({ id, login }) => id === account.id && login === account.login)) this.setMeta('refused_accounts', [...offered, account]);
   }
 
   /** Answers a help command with Manki's command table and a thumbs-up on the command, with no run. */
@@ -2012,13 +2041,13 @@ export class PrCoordinator extends DurableObject<Env> {
       const edit = editOf(item);
       const allows = (edit.ticks ?? []).filter(({ box }) => box === 'allow');
       const ids = allows.map(({ id }) => id ?? '');
-      // The label must name the login refused under the box's id, so an edited box cannot allow another account.
+      // The label must name the login offered under the box's id, so an edited box cannot allow another account.
       const refused = new Map((this.getMeta<Account[]>('refused_accounts') ?? []).map(({ id, login }) => [String(id), login.toLowerCase()]));
-      const refusal = edit.inRefusal === true
+      const offer = edit.offered === true
         && allows.every(({ id, login }) => id !== undefined && login !== undefined && refused.get(id) === login.toLowerCase());
-      if (!maintainer || !refusal) {
+      if (!maintainer || !offer) {
         await this.revertBoxes(item);
-        return end('skipped', !maintainer ? 'ticker lacks the maintain role' : edit.inRefusal === true ? 'the box names no account this PR refused' : 'the box is not in a refusal reply');
+        return end('skipped', !maintainer ? 'ticker lacks the maintain role' : edit.offered === true ? 'the box names no account this PR refused' : 'the box is not in a message that offers it');
       }
       const accounts: Account[] = [];
       for (const id of ids) {
@@ -2034,7 +2063,15 @@ export class PrCoordinator extends DurableObject<Env> {
         this.calls++;
         await registry.allowAccount(target.repositoryId, account, item.sender);
       }
-      return end('done', `allowed ${accounts.map((account) => account.login).join(', ')}`);
+      // The author's pushes are reviewed from now on, so a PR from their fork gets the review its last push did not.
+      const pull = await this.unreviewedPull();
+      const author = pull?.fork ? accounts.find((account) => account.id === pull.author) : undefined;
+      if (!this.isDispatching(item.id)) return;
+      const review = author && this.enqueue({
+        lane: 'state', kind: 'review', event: 'pull_request.synchronize', headSha: pull!.head, objectId: null, sender: author.login, senderId: author.id,
+        trusted: true, acknowledge: false, writer: true,
+      }, item.delivery, Date.now());
+      return end('done', `allowed ${accounts.map((account) => account.login).join(', ')}${review ? `, review ${review}` : ''}`);
     }
 
     let reply: string;
@@ -2136,17 +2173,52 @@ export class PrCoordinator extends DurableObject<Env> {
    */
   private async showDraft(item: WorkRow): Promise<void> {
     const head = item.head_sha ?? '';
-    if (!(await this.unreviewedDraft(head))) {
+    if (!(await this.unreviewedPull(head))?.draft) {
       if (this.isDispatching(item.id)) this.finish(item.id, 'skipped', 'the draft notice no longer applies');
       return;
     }
     await this.postNotice(item, {
       key: 'draft_notice', name: 'draft notice', marker: DRAFT_NOTICE_MARKER, text: draftNotice(head),
-      refresh: (body) => withSettingsStatus(withDraftBoxes(body), DRAFT_STATUS, ['auto'], head),
-      // A change of Review every push that is not applied yet decides the box, so the notice must not untick it.
-      applies: () => !this.reported().settings.auto && this.sql.exec(
-        `SELECT 1 FROM work WHERE (kind = 'review' OR (kind = 'settings' AND boxes LIKE '%"box":"auto"%')) AND (status = 'queued' OR ${ACTIVE})`,
-      ).toArray().length === 0,
+      refresh: (body) => withSettingsStatus(withBoxes(body, ['draft', 'auto']), DRAFT_STATUS, ['auto'], head),
+      applies: () => this.noticeApplies(),
+    });
+  }
+
+  /**
+   * Whether a notice that a push gets no review still holds: Review every push is not ticked and no review is queued or
+   * under way. A change of Review every push that is not applied yet decides the box, so the notice must not untick it.
+   */
+  private noticeApplies(): boolean {
+    return !this.reported().settings.auto && this.sql.exec(
+      `SELECT 1 FROM work WHERE (kind = 'review' OR (kind = 'settings' AND boxes LIKE '%"box":"auto"%')) AND (status = 'queued' OR ${ACTIVE})`,
+    ).toArray().length === 0;
+  }
+
+  /** Records that the PR offers the Review every push box, so Manki shows it. */
+  private offerAutoBox(): void {
+    const state = this.reported();
+    if (state.settings.auto === undefined) this.setMeta('pr_state', { ...state, settings: { ...state.settings, auto: false } });
+  }
+
+  /**
+   * Tells a PR from a fork that a push by someone without write access is not reviewed, with the boxes that change it.
+   * As for a draft, a settings comment the PR already has gets the status line and the Review every push box instead.
+   */
+  private async showFork(item: WorkRow): Promise<void> {
+    const head = item.head_sha ?? '';
+    const pusher = item.sender_id === null || item.sender === '' ? null : { id: item.sender_id, login: item.sender };
+    const text = forkNotice(head, pusher);
+    const pull = settingsHead(text) === null ? null : await this.unreviewedPull(head);
+    if (!pull?.fork || pull.draft) {
+      if (this.isDispatching(item.id)) this.finish(item.id, 'skipped', 'the fork notice no longer applies');
+      return;
+    }
+    this.offerAutoBox();
+    if (pusher) this.offerAllowBox(pusher);
+    await this.postNotice(item, {
+      key: 'fork_notice', name: 'fork notice', marker: FORK_NOTICE_MARKER, text,
+      refresh: (body) => withSettingsStatus(withBoxes(body, ['auto']), FORK_STATUS, ['auto'], head),
+      applies: () => this.noticeApplies(),
     });
   }
 
@@ -2162,8 +2234,7 @@ export class PrCoordinator extends DurableObject<Env> {
    */
   private offerDraftReview(item: WorkRow, pr: PullRequestRead, config: BaseConfig, target: Target): void {
     if (isBot(pr.user ?? undefined) || !autoReviewIsOn(config) || this.skipRule(config, pr, item.head_sha, item.sender, target) !== null) return;
-    const state = this.reported();
-    if (state.settings.auto === undefined) this.setMeta('pr_state', { ...state, settings: { ...state.settings, auto: false } });
+    this.offerAutoBox();
     const work: Work = {
       lane: 'help', kind: 'draft_notice', event: item.event, headSha: pr.head.sha, objectId: null, sender: item.sender,
       trusted: true, acknowledge: false, writer: true,
@@ -2196,6 +2267,11 @@ export class PrCoordinator extends DurableObject<Env> {
     }
     // A retry after a dispatch attempt may find that attempt's run, so only the first attempt can drop or skip.
     const first = item.attempts === 0;
+    // Anyone may have pushed the newer commit to the fork. Its own delivery decides whether it is reviewed.
+    if (push && first && isFork(pr, target) && pr.head.sha !== item.head_sha && !this.reported().settings.auto) {
+      this.finish(item.id, 'skipped', 'a newer commit was pushed to the fork');
+      return null;
+    }
     const { config, fromDefault } = push && first ? await this.baseConfig(pr, target) : { config: null, fromDefault: false };
     if (!this.isDispatching(item.id)) return null;
     // A draft is reviewed on request, such as by its settings box, unless the base config or its Review every push box reviews it.
@@ -2434,7 +2510,7 @@ export class PrCoordinator extends DurableObject<Env> {
       // Who pushed a head other than the queued one is unknown, as for a catch-up, so no author rule matches it.
       sender: pr.head.sha === queuedHead ? sender : '',
       branch: pr.head.ref,
-      fromFork: pr.head.repo?.id !== target.repositoryId,
+      fromFork: isFork(pr, target),
     });
   }
 

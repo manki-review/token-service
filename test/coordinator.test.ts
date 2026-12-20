@@ -54,6 +54,7 @@ import {
   COMMENT_ID,
   DISPATCH_WORKFLOW_YAML,
   EVENT_WORKFLOW_YAML,
+  FORK_AUTHOR,
   forkPullRequestEvent,
   HEAD_SHA,
   issueCommentEvent,
@@ -707,6 +708,7 @@ function fakeGitHub(number: number) {
     draft: false,
     labels: [] as string[],
     author: 'octocat',
+    authorId: 1,
     authorType: 'User',
     headRef: 'feature',
     headRepositoryId: REPOSITORY_ID,
@@ -858,7 +860,7 @@ function fakeGitHub(number: number) {
         state: state.prState,
         draft: state.draft,
         labels: state.labels.map((name) => ({ name })),
-        user: { login: state.author, type: state.authorType },
+        user: { login: state.author, id: state.authorId, type: state.authorType },
         head: { sha: state.head, ref: state.headRef, repo: { id: state.headRepositoryId } },
         base: { ref: state.baseRef },
         html_url: `https://github.com/${OWNER}/${REPO}/pull/${number}`,
@@ -2241,19 +2243,29 @@ describe('PrCoordinator dispatch', () => {
   const notices = async (pr: ReturnType<typeof pullRequest>) =>
     (await workRows(pr.stub)).filter((row) => row.kind === 'fork_notice').map((row) => [row.lane, row.status, row.note]);
   /** The notice of a PR whose head is the one `forkPullRequestEvent` names. */
-  const FORK_NOTICE = forkNotice(HEAD_SHA);
+  const FORK_NOTICE = forkNotice(HEAD_SHA, { id: FORK_AUTHOR.id, login: FORK_AUTHOR.login });
+  /** The GitHub of a PR from the fork of `FORK_AUTHOR`, whose head is the one `forkPullRequestEvent` names. */
+  const forkGitHub = (number: number) =>
+    Object.assign(fakeGitHub(number), { head: HEAD_SHA, headRepositoryId: 999, author: FORK_AUTHOR.login, authorId: FORK_AUTHOR.id });
+  const forkHead = (sha: string) => ({ head: { sha, repo: { full_name: 'mallory/manki' } } });
   /** `BLOCK_RE` of manki `src/settings.ts`, by which the Action reads, rewrites and removes a settings block. */
   const MANKI_BLOCK_RE = /(?:^|\n+)---\n(?:Last reviewed `([0-9a-f]+)`|Not reviewed yet) · head `([0-9a-f]+)` · ([^\n]*)\n((?:- \[[ xX]\] [^\n]*\n)*)<!-- manki-settings -->((?:\n<!-- [^\n]* -->)*)\s*$/;
 
   it('tells a PR from a fork once that it gets no automatic review, in a comment and never a check', async () => {
     const pr = pullRequest();
-    const github = fakeGitHub(pr.number);
+    const github = forkGitHub(pr.number);
     const opened = crypto.randomUUID();
     await deliver(pr, 'opened', {}, opened);
-    // The block is what manki `renderSettingsBlock` returns for a PR without a review and with the again and deeper boxes.
+    // The block is what manki `renderSettingsBlock` returns for a PR without a review and with the again, deeper and auto boxes.
     expect(FORK_NOTICE).toBe([
-      'This pull request comes from a fork, so Manki does not review it automatically. Someone with write access to this repository can start a review '
-      + 'by ticking a box in the settings block below or by commenting `/manki review`, and has to do so again after each push.',
+      'This pull request comes from a fork, so Manki reviews only pushes by people with write access to this repository automatically. '
+      + 'Someone with write access can tick a box at the end of this comment, or comment `/manki review`, to review the current commit. '
+      + '**Review every push** reviews it now and again after each push to this pull request, whoever pushes.',
+      '',
+      'A maintainer can tick the next box instead. Manki then reviews every push by `@mallory` in this repository, and also acts on their replies and commands.',
+      '',
+      '<!-- manki-issue-box -->',
+      '- [ ] Allow @mallory to use Manki in this repository <!-- manki-box:allow:71 -->',
       '',
       '<!-- manki-fork-notice -->',
       '',
@@ -2261,35 +2273,36 @@ describe('PrCoordinator dispatch', () => {
       'Not reviewed yet · head `aaaaaaa` · no automatic review',
       '- [ ] Review now <!-- manki-box:again -->',
       '- [ ] Deeper review <!-- manki-box:deeper -->',
+      '- [ ] Review every push <!-- manki-box:auto -->',
       '<!-- manki-settings -->',
     ].join('\n'));
     // The Action reads the block as one of its own, and leaves the notice with its marker when it removes the block.
     expect(MANKI_BLOCK_RE.exec(FORK_NOTICE)?.slice(1, 4)).toEqual([undefined, 'aaaaaaa', 'no automatic review']);
-    expect(FORK_NOTICE.replace(MANKI_BLOCK_RE, '')).toMatch(/after each push\.\n\n<!-- manki-fork-notice -->$/);
+    expect(FORK_NOTICE.replace(MANKI_BLOCK_RE, '')).toMatch(/<!-- manki-box:allow:71 -->\n\n<!-- manki-fork-notice -->$/);
     expect(github.comments).toEqual([FORK_NOTICE]);
-    // The Worker reads the opt-in and posts the comment, and nothing else: no check, no status and no run.
+    // The Worker looks the pusher up, reads the opt-in and the PR and posts the comment, and nothing else: no check, no status and no run.
     const comments = `/repos/${OWNER}/${REPO}/issues/${pr.number}/comments`;
     const mint = `/app/installations/${INSTALLATION_ID}/access_tokens`;
-    expect(vi.mocked(fetch).mock.calls.map(([input, init]) => `${init?.method ?? 'GET'} ${new URL(String(input)).pathname}`)).toEqual([
-      `POST ${mint}`, `GET /repositories/${REPOSITORY_ID}`, 'POST /graphql', `POST ${mint}`, 'POST /graphql', `POST ${comments}`,
-    ]);
-    expect(github.mints).toEqual([
-      { permissions: { contents: 'read', metadata: 'read' }, repository_ids: [REPOSITORY_ID] },
-      { permissions: { issues: 'write', pull_requests: 'write' }, repository_ids: [REPOSITORY_ID] },
-    ]);
+    const writes = vi.mocked(fetch).mock.calls.filter(([, init]) => (init?.method ?? 'GET') !== 'GET').map(([input]) => new URL(String(input)).pathname);
+    expect(writes.filter((path) => path !== mint && path !== '/graphql')).toEqual([comments]);
+    expect(github.mints.flatMap(({ permissions }) => Object.entries(permissions)).filter(([, level]) => level === 'write')).toEqual([['issues', 'write'], ['pull_requests', 'write']]);
 
-    // A redelivery, a second ready for review, a push and a reopen post no second one.
+    // A redelivery, a second ready for review, a push and a reopen post no second one. The push moves the head it names.
+    github.issueComments.set(5005, github.comments[0]);
     await deliver(pr, 'opened', {}, opened);
     await deliver(pr, 'ready_for_review', { updated_at: '2030-01-02T00:00:00Z' });
-    await deliver(pr, 'synchronize', { head: { sha: SHA_2, repo: { full_name: 'mallory/manki' } } });
+    expect(github.issueComments.get(5005)).toBe(FORK_NOTICE);
+    github.head = SHA_2;
+    await deliver(pr, 'synchronize', forkHead(SHA_2));
     await deliver(pr, 'reopened');
     expect(github.comments).toHaveLength(1);
-    expect(await notices(pr)).toEqual([['help', 'done', 'posted the fork notice'], ['help', 'skipped', 'fork notice already posted']]);
+    expect(github.issueComments.get(5005)).toBe(FORK_NOTICE.replace('aaaaaaa', SHA_2.slice(0, 7)));
+    expect(await notices(pr)).toEqual([['help', 'done', 'posted the fork notice'], ['help', 'skipped', 'fork notice already posted'], ['help', 'skipped', 'fork notice already posted']]);
     expect([github.checkRuns, github.waitingChecks, github.dispatches]).toEqual([[], [], []]);
 
     // A PR whose state is gone holds the notice among its comments, here without the block a review took, so it is not told again.
     const forgotten = pullRequest();
-    const told = fakeGitHub(forgotten.number);
+    const told = forkGitHub(forgotten.number);
     told.issueComments.set(1, FORK_NOTICE.replace(MANKI_BLOCK_RE, ''));
     told.issueComments.set(2, 'Why not a map?');
     told.commentAuthors.set(2, 'alice');
@@ -2299,7 +2312,7 @@ describe('PrCoordinator dispatch', () => {
 
     // A failed post is tried again. When GitHub stored the comment and only its reply was lost, the retry finds it.
     const flaky = pullRequest();
-    const failing = Object.assign(fakeGitHub(flaky.number), { commentStatus: 502 });
+    const failing = Object.assign(forkGitHub(flaky.number), { commentStatus: 502 });
     await deliver(flaky, 'opened');
     expect(await workRows(flaky.stub)).toMatchObject([{ status: 'queued', errors: 1 }]);
     failing.commentStatus = 0;
@@ -2315,33 +2328,33 @@ describe('PrCoordinator dispatch', () => {
 
   it('posts no fork notice on a draft until it is marked ready, on a bot\'s PR, on a branch of the repository, without the opt-in or when GitHub refuses it', async () => {
     const draft = pullRequest();
-    let github = fakeGitHub(draft.number);
+    let github = forkGitHub(draft.number);
     await deliver(draft, 'opened', { draft: true });
     expect(await tableNames(draft.stub)).toEqual([]);
     await deliver(draft, 'ready_for_review');
     expect(github.comments).toEqual([FORK_NOTICE]);
 
     const bot = pullRequest();
-    github = fakeGitHub(bot.number);
+    github = forkGitHub(bot.number);
     await deliver(bot, 'opened', { user: BOT_SENDER });
     expect(await tableNames(bot.stub)).toEqual([]);
     expect(github.comments).toEqual([]);
 
     // A PR on a branch of the repository is reviewed instead.
     const own = pullRequest();
-    github = fakeGitHub(own.number);
+    github = Object.assign(forkGitHub(own.number), { head: SHA_1, headRepositoryId: REPOSITORY_ID });
     await deliver(own, 'opened', {}, undefined, own.push(SHA_1, 'opened'));
     expect(github.comments).toEqual([]);
     expect(await workRows(own.stub)).toMatchObject([{ kind: 'review', status: 'running' }]);
 
     const plain = pullRequest();
-    github = Object.assign(fakeGitHub(plain.number), { workflows: { 'manki.yml': EVENT_WORKFLOW_YAML } });
+    github = Object.assign(forkGitHub(plain.number), { workflows: { 'manki.yml': EVENT_WORKFLOW_YAML } });
     await deliver(plain, 'opened');
     expect(github.comments).toEqual([]);
     expect(await notices(plain)).toEqual([['help', 'skipped', 'not opted in: no Manki workflow runs on workflow_dispatch']]);
 
     const off = pullRequest();
-    github = fakeGitHub(off.number);
+    github = forkGitHub(off.number);
     setDispatchEnabled(false);
     await deliver(off, 'opened');
     setDispatchEnabled(true);
@@ -2350,7 +2363,7 @@ describe('PrCoordinator dispatch', () => {
 
     // A refusal, as on a locked PR, is not tried again. A later ready for review asks once more.
     const locked = pullRequest();
-    github = Object.assign(fakeGitHub(locked.number), { commentStatus: 403 });
+    github = Object.assign(forkGitHub(locked.number), { commentStatus: 403 });
     await deliver(locked, 'opened');
     expect(await notices(locked)).toEqual([['help', 'failed', 'posting the fork notice was refused with 403']]);
     github.commentStatus = 201;
@@ -2360,18 +2373,19 @@ describe('PrCoordinator dispatch', () => {
 
     // The notice names the head, so a delivery whose head is no commit id posts nothing.
     const headless = pullRequest();
-    github = fakeGitHub(headless.number);
+    github = forkGitHub(headless.number);
     await deliver(headless, 'opened', { head: { sha: '`x` <!-- manki-settings -->', repo: { full_name: 'mallory/manki' } } });
     expect(github.comments).toEqual([]);
-    expect(await notices(headless)).toEqual([['help', 'skipped', 'the delivery names no head commit']]);
+    expect(await notices(headless)).toEqual([['help', 'skipped', 'the fork notice no longer applies']]);
   });
 
   it('starts one review of a fork PR for a writer\'s tick of a box in its notice, and puts back the tick of anyone else', async () => {
     const pr = pullRequest();
-    const github = Object.assign(fakeGitHub(pr.number), { headRepositoryId: 999, permissions: { alice: 'write', bob: 'triage' } as Record<string, string> });
+    const github = Object.assign(forkGitHub(pr.number), { head: SHA_1, permissions: { alice: 'write', bob: 'triage' } as Record<string, string> });
     await deliver(pr, 'opened', { head: { sha: SHA_1, repo: { full_name: 'mallory/manki' } } });
     const NOTICE = 5005;
-    expect(github.comments).toEqual([forkNotice(SHA_1)]);
+    const notice = forkNotice(SHA_1, { id: FORK_AUTHOR.id, login: FORK_AUTHOR.login });
+    expect(github.comments).toEqual([notice]);
     github.issueComments.set(NOTICE, github.comments[0]);
     /** Delivers an edit of the notice to `/webhook` and runs the alarm twice, so a review it queues starts. */
     const send = async (payload: WebhookPayload, delivery?: string) => {
@@ -2398,7 +2412,7 @@ describe('PrCoordinator dispatch', () => {
     for (const sender of ['mallory', 'bob']) {
       await send(tick('Review now', sender));
       await send(tick('Deeper review', sender));
-      expect(github.issueComments.get(NOTICE)).toBe(forkNotice(SHA_1));
+      expect(github.issueComments.get(NOTICE)).toBe(notice);
     }
     expect(github.permissionReads).toEqual(['mallory', 'bob']);
     expect((await workRows(pr.stub)).slice(1).map((row) => [row.kind, row.status, row.note])).toEqual(
@@ -2444,13 +2458,129 @@ describe('PrCoordinator dispatch', () => {
 
     // The tick got nothing a review command by the same writer does not get on a PR from a fork.
     const commanded = pullRequest();
-    const plain = Object.assign(fakeGitHub(commanded.number), { headRepositoryId: 999, permissions: { alice: 'write' } as Record<string, string> });
+    const plain = Object.assign(forkGitHub(commanded.number), { head: SHA_1, permissions: { alice: 'write' } as Record<string, string> });
     const alice = { login: 'alice', type: 'User' };
     const command = issueCommentEvent('/manki review', { number: commanded.number, author: alice, sender: alice, association: 'NONE', issueAuthor: 'mallory' });
     expect((await postWebhook({ event: 'issue_comment', payload: command })).status).toBe(202);
     await runDurableObjectAlarm(commanded.stub);
     expect(plain.dispatches).toHaveLength(1);
     expect(granted(plain)).toEqual({ ...got, tokens: expect.arrayContaining(got.tokens) });
+  });
+
+  describe('pushes to a PR from a fork', () => {
+    /** Delivers a push of `sha` by `login` to `/webhook` and runs the alarm twice, so what it queues is handled. */
+    const push = async (pr: ReturnType<typeof pullRequest>, github: ReturnType<typeof forkGitHub>, login: string, sha: string, action = 'synchronize') => {
+      github.head = sha;
+      const sender = { login, id: github.accounts[login]?.id ?? 99, type: 'User' };
+      const payload = { ...forkPullRequestEvent(action, { number: pr.number, draft: github.draft, ...forkHead(sha), ...(action === 'opened' && { user: sender }) }), sender };
+      const { status } = await postWebhook({ event: 'pull_request', payload });
+      for (let i = 0; i < 2; i++) await runDurableObjectAlarm(pr.stub);
+      return status;
+    };
+    /** Ticks or unticks the box labelled `label` in Manki's comment 5005 as `login`, and runs the alarm twice. */
+    const toggle = async (pr: ReturnType<typeof pullRequest>, github: ReturnType<typeof forkGitHub>, login: string, label: string) => {
+      const before = github.issueComments.get(5005)!;
+      const after = before.replace(new RegExp(`- \\[([ x])\\] ${label}`), (_line, tick: string) => `- [${tick === 'x' ? ' ' : 'x'}] ${label}`);
+      github.issueComments.set(5005, after);
+      advanceClock(1000);
+      const payload = issueCommentEvent(after, { number: pr.number, action: 'edited', author: MANKI_AUTHOR, sender: { login, type: 'User' }, previousBody: before });
+      const updated_at = new Date().toISOString();
+      expect((await postWebhook({ event: 'issue_comment', payload: { ...payload, comment: { ...payload.comment!, id: 5005, updated_at } } })).status).toBe(202);
+      for (let i = 0; i < 2; i++) await runDurableObjectAlarm(pr.stub);
+    };
+    const reviews = async (pr: ReturnType<typeof pullRequest>) =>
+      (await workRows(pr.stub)).filter((row) => row.kind === 'review').map((row) => [row.event, row.status, row.run_head ?? row.note]);
+    const opened = async (writers: Record<string, string> = {}) => {
+      const pr = pullRequest();
+      return { pr, github: Object.assign(forkGitHub(pr.number), { permissions: writers }) };
+    };
+
+    it('reviews the pushes of a writer like those to a branch of the repository, and tells the PR about anyone else\'s', async () => {
+      const { pr, github } = await opened({ walt: 'write' });
+      await push(pr, github, 'walt', SHA_1, 'opened');
+      expect(github.dispatches.map(({ inputs }) => [inputs.event, inputs.action])).toEqual([['pull_request', 'opened']]);
+      expect(github.comments).toEqual([]);
+      expect((await pr.stub.state()).settings).toEqual({ paused: false });
+      await pr.stub.runCompleted(key('d-first'), 9000, 'success');
+
+      await push(pr, github, 'mallory', SHA_2);
+      expect(github.dispatches).toHaveLength(1);
+      expect(github.comments).toEqual([forkNotice(SHA_2, { id: 99, login: 'mallory' })]);
+      expect((await pr.stub.state()).settings).toEqual({ paused: false, auto: false });
+
+      await push(pr, github, 'walt', SHA_3);
+      expect(await reviews(pr)).toEqual([['pull_request.opened', 'done', SHA_1], ['pull_request.synchronize', 'running', SHA_3]]);
+    });
+
+    it('never starts a writer\'s review on a newer commit someone else pushed', async () => {
+      const { pr, github } = await opened({ walt: 'write' });
+      const sender = { login: 'walt', type: 'User' };
+      const payload = { ...forkPullRequestEvent('synchronize', { number: pr.number, ...forkHead(SHA_1) }), sender };
+      expect((await postWebhook({ event: 'pull_request', payload })).status).toBe(202);
+      github.head = SHA_2;
+      await runDurableObjectAlarm(pr.stub);
+      expect(github.dispatches).toEqual([]);
+      expect(await reviews(pr)).toEqual([['pull_request.synchronize', 'skipped', 'a newer commit was pushed to the fork']]);
+    });
+
+    it('reviews every push while Review every push is ticked, and none once it is unticked', async () => {
+      const { pr, github } = await opened({ walt: 'write' });
+      await push(pr, github, 'mallory', SHA_1, 'opened');
+      github.issueComments.set(5005, github.comments[0]);
+      // The author cannot tick it.
+      await toggle(pr, github, 'mallory', 'Review every push');
+      expect(github.issueComments.get(5005)).toBe(github.comments[0]);
+      expect(github.dispatches).toEqual([]);
+
+      await toggle(pr, github, 'walt', 'Review every push');
+      expect(github.dispatches).toHaveLength(1);
+      await pr.stub.runCompleted(key('d-ticked'), 9000, 'success');
+      await push(pr, github, 'mallory', SHA_2);
+      expect((await reviews(pr)).at(-1)).toEqual(['pull_request.synchronize', 'running', SHA_2]);
+      await pr.stub.runCompleted(key('d-pushed'), 9001, 'success');
+
+      // The box gives the author no other right.
+      await pr.send('issue_comment', issueCommentEvent('/manki explain', { number: pr.number, association: 'NONE', sender: FORK_AUTHOR, author: FORK_AUTHOR }));
+      await runDurableObjectAlarm(pr.stub);
+      expect(github.dispatches).toHaveLength(2);
+
+      await toggle(pr, github, 'walt', 'Review every push');
+      await push(pr, github, 'mallory', SHA_3);
+      expect(github.dispatches).toHaveLength(2);
+      expect(github.issueComments.get(5005)).toContain(`head \`${SHA_3.slice(0, 7)}\` · no automatic review`);
+    });
+
+    it('reviews the PR and the author\'s later pushes at once when a maintainer ticks the allow box in the notice', async () => {
+      const { pr, github } = await opened({ walt: 'write', maya: 'maintain' });
+      github.accounts = { nell: { id: 81 } };
+      Object.assign(github, { author: 'nell', authorId: 81 });
+      await push(pr, github, 'nell', SHA_1, 'opened');
+      github.issueComments.set(5005, github.comments[0]);
+      await toggle(pr, github, 'walt', 'Allow @nell');
+      expect(github.issueComments.get(5005)).toBe(github.comments[0]);
+      expect(github.dispatches).toEqual([]);
+
+      await toggle(pr, github, 'maya', 'Allow @nell');
+      expect(github.dispatches.map(({ inputs }) => [inputs.event, inputs.action])).toEqual([['pull_request', 'synchronize']]);
+      await pr.stub.runCompleted(key('d-allowed'), 9000, 'success');
+      await push(pr, github, 'nell', SHA_2);
+      expect(await reviews(pr)).toEqual([['pull_request.synchronize', 'done', SHA_1], ['pull_request.synchronize', 'running', SHA_2]]);
+      await RUNTIME_ENV.RECONCILER.getByName(RECONCILER_NAME).disallowAccount(REPOSITORY_ID, { id: 81, login: 'nell' });
+    });
+
+    it('drops an outsider\'s push to a draft, and fails a delivery whose sender cannot be looked up', async () => {
+      const { pr, github } = await opened();
+      github.draft = true;
+      expect(await push(pr, github, 'mallory', SHA_1)).toBe(202);
+      expect(await tableNames(pr.stub)).toEqual([]);
+      const failing = vi.spyOn(Reconciler.prototype, 'isAllowedAccount').mockRejectedValue(new Error('storage is gone'));
+      try {
+        expect(await push(pr, github, 'mallory', SHA_2)).toBe(500);
+      } finally {
+        failing.mockRestore();
+      }
+      expect(await tableNames(pr.stub)).toEqual([]);
+    });
   });
 
   describe('draft notice', () => {
@@ -2677,14 +2807,10 @@ describe('PrCoordinator dispatch', () => {
         ['pull_request_review', on(reviewEvent('submitted', { user, author_association: 'NONE' }))],
       ] as const;
     };
-    const run = async (login: string, runId: number) => {
-      for (const [event, payload] of from(login)) {
-        await pr.send(event, payload);
-        await runDurableObjectAlarm(pr.stub);
-        await pr.stub.runCompleted(key(crypto.randomUUID()), runId, 'success');
-      }
-    };
-    await run('mallory', 9000);
+    for (const [event, payload] of from('mallory')) {
+      await pr.send(event, payload);
+      await runDurableObjectAlarm(pr.stub);
+    }
     expect(github.dispatches).toEqual([]);
     expect((await workRows(pr.stub)).map((row) => [row.kind, row.status, row.note])).toEqual([
       ['thread', 'skipped', 'commenter has no write access'],
@@ -2693,7 +2819,7 @@ describe('PrCoordinator dispatch', () => {
     ]);
     expect(github.comments).toEqual([]);
 
-    const [[event, reply], [resolved, resolution]] = from('frida');
+    const [[event, reply], [resolved, resolution], [submitted, review]] = from('frida');
     await pr.send(event, reply);
     await runDurableObjectAlarm(pr.stub);
     expect(github.dispatches.map(({ inputs }) => [inputs.event, inputs.action])).toEqual([['pull_request_review_comment', 'created']]);
@@ -2702,6 +2828,14 @@ describe('PrCoordinator dispatch', () => {
       expect((await postWebhook({ event: resolved, payload })).status).toBe(202);
     }
     expect((await workRows(pr.stub)).at(-1)).toMatchObject({ kind: 'review_state', status: 'queued', sender: 'frida', writer: 1 });
+    await pr.stub.runCompleted(key('d-reply'), 9000, 'success');
+    await runDurableObjectAlarm(pr.stub);
+    await pr.stub.runCompleted(key('d-resolved'), 9001, 'success');
+    await pr.send(submitted, review);
+    await runDurableObjectAlarm(pr.stub);
+    expect(github.dispatches.slice(1).map(({ inputs }) => [inputs.event, inputs.action])).toEqual([
+      ['pull_request_review_thread', 'resolved'], ['pull_request_review', 'submitted'],
+    ]);
   });
 
   it('tries a command again when the allow list cannot be read, and posts no refusal for it', async () => {
@@ -2775,7 +2909,7 @@ describe('PrCoordinator dispatch', () => {
       expect(github.issueComments.get(id)).toBe(before);
     }
     expect((await workRows(pr.stub)).slice(-2).map((row) => [row.status, row.note])).toEqual([
-      ['skipped', 'the box is not in a refusal reply'], ['skipped', 'the box names no account this PR refused'],
+      ['skipped', 'the box is not in a message that offers it'], ['skipped', 'the box names no account this PR refused'],
     ]);
     // A box whose label names one refused account and whose id names another is put back too.
     await comment('pia', '/manki explain');
