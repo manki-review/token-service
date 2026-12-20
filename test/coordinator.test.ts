@@ -2523,6 +2523,39 @@ describe('PrCoordinator dispatch', () => {
       expect(await reviews(pr)).toEqual([['pull_request.synchronize', 'skipped', 'a newer commit was pushed to the fork']]);
     });
 
+    it.each([
+      ['started none', false, ['pull_request.synchronize', 'skipped', SHA_1]],
+      ['did start a run', true, ['pull_request.synchronize', 'running', SHA_1]],
+    ])('never retries a writer\'s review on a newer commit someone else pushed, when the failed dispatch %s', async (_label, ran, expected) => {
+      const { pr, github } = await opened({ walt: 'write' });
+      github.dispatchStatuses = [502];
+      await push(pr, github, 'walt', SHA_1);
+      expect(github.dispatches).toHaveLength(1);
+      const { inputs } = github.dispatches[0];
+      const display_title = `Manki ${inputs.event}.${inputs.action} on #${inputs.pr} (${inputs.delivery_id})`;
+      if (ran) github.listedRuns = [{ id: 7001, display_title, created_at: new Date().toISOString(), actor: { login: 'manki-review[bot]' } }];
+      await push(pr, github, 'mallory', SHA_2);
+      advanceClock(DISPATCH_BACKOFF_MS[0]);
+      for (let i = 0; i < 2; i++) await runDurableObjectAlarm(pr.stub);
+      expect(github.dispatches).toHaveLength(1);
+      expect(await reviews(pr)).toEqual([expected]);
+      expect(github.comments).toEqual([forkNotice(SHA_2, { id: 99, login: 'mallory' })]);
+    });
+
+    it('tells the PR about someone else\'s push while writers\' reviews of older commits run and wait', async () => {
+      const { pr, github } = await opened({ walt: 'write' });
+      await push(pr, github, 'walt', SHA_1);
+      await push(pr, github, 'walt', SHA_2);
+      await push(pr, github, 'mallory', SHA_3);
+      expect((await reviews(pr)).map(([, status]) => status)).toEqual(['running', 'queued']);
+      expect(github.comments).toEqual([forkNotice(SHA_3, { id: 99, login: 'mallory' })]);
+
+      await pr.stub.runCompleted(key('d-older'), 9000, 'success');
+      await runDurableObjectAlarm(pr.stub);
+      expect(github.dispatches).toHaveLength(1);
+      expect((await reviews(pr)).at(-1)).toEqual(['pull_request.synchronize', 'skipped', 'a newer commit was pushed to the fork']);
+    });
+
     it('reviews every push while Review every push is ticked, and none once it is unticked', async () => {
       const { pr, github } = await opened({ walt: 'write' });
       await push(pr, github, 'mallory', SHA_1, 'opened');

@@ -103,6 +103,7 @@ const NOT_STARTED = new Set(['queued', 'requested', 'waiting', 'pending']);
 /** A larger `.manki.yml` is not parsed for skip rules, as it costs too much CPU in an alarm. */
 const MAX_CONFIG_BYTES = 64 * 1024;
 const PAUSED_NOTE = 'pull request is paused';
+const FORK_MOVED_NOTE = 'a newer commit was pushed to the fork';
 
 export type WorkStatus = 'queued' | 'dispatching' | 'running' | 'done' | 'failed' | 'timed_out' | 'dropped' | 'skipped';
 
@@ -1390,6 +1391,10 @@ export class PrCoordinator extends DurableObject<Env> {
         return;
       }
     }
+    if (review?.outdated) {
+      this.finish(item.id, 'skipped', FORK_MOVED_NOTE);
+      return;
+    }
 
     const token = await this.token({ actions: 'write' });
     if (!this.isDispatching(item.id)) return;
@@ -2187,10 +2192,13 @@ export class PrCoordinator extends DurableObject<Env> {
   /**
    * Whether a notice that a push gets no review still holds: Review every push is not ticked and no review is queued or
    * under way. A change of Review every push that is not applied yet decides the box, so the notice must not untick it.
+   * With `forkHead`, the review of a push of another commit does not count, since it never covers that head of a fork.
    */
-  private noticeApplies(): boolean {
+  private noticeApplies(forkHead: string | null = null): boolean {
     return !this.reported().settings.auto && this.sql.exec(
-      `SELECT 1 FROM work WHERE (kind = 'review' OR (kind = 'settings' AND boxes LIKE '%"box":"auto"%')) AND (status = 'queued' OR ${ACTIVE})`,
+      `SELECT 1 FROM work WHERE (status = 'queued' OR ${ACTIVE}) AND ((kind = 'settings' AND boxes LIKE '%"box":"auto"%')
+         OR (kind = 'review' AND (? IS NULL OR event NOT LIKE 'pull_request.%' OR head_sha = ?)))`,
+      forkHead, forkHead,
     ).toArray().length === 0;
   }
 
@@ -2218,7 +2226,7 @@ export class PrCoordinator extends DurableObject<Env> {
     await this.postNotice(item, {
       key: 'fork_notice', name: 'fork notice', marker: FORK_NOTICE_MARKER, text,
       refresh: (body) => withSettingsStatus(withBoxes(body, ['auto']), FORK_STATUS, ['auto'], head),
-      applies: () => this.noticeApplies(),
+      applies: () => this.noticeApplies(head),
     });
   }
 
@@ -2253,9 +2261,9 @@ export class PrCoordinator extends DurableObject<Env> {
 
   /**
    * Re-reads the PR before a review starts. Returns null when the review does not start now, and otherwise whether its
-   * run may get a waiting check.
+   * run may get a waiting check. `outdated` means a retry may only take over the run an earlier attempt started.
    */
-  private async refreshReview(item: WorkRow, target: Target): Promise<{ waitingCheck: boolean } | null> {
+  private async refreshReview(item: WorkRow, target: Target): Promise<{ waitingCheck: boolean; outdated?: boolean } | null> {
     const { pr, token } = await this.readPull(target);
     if (!this.isDispatching(item.id)) return null;
     const push = item.event.startsWith('pull_request.');
@@ -2268,8 +2276,9 @@ export class PrCoordinator extends DurableObject<Env> {
     // A retry after a dispatch attempt may find that attempt's run, so only the first attempt can drop or skip.
     const first = item.attempts === 0;
     // Anyone may have pushed the newer commit to the fork. Its own delivery decides whether it is reviewed.
-    if (push && first && isFork(pr, target) && pr.head.sha !== item.head_sha && !this.reported().settings.auto) {
-      this.finish(item.id, 'skipped', 'a newer commit was pushed to the fork');
+    if (push && isFork(pr, target) && pr.head.sha !== item.head_sha && !this.reported().settings.auto) {
+      if (!first) return { waitingCheck: false, outdated: true };
+      this.finish(item.id, 'skipped', FORK_MOVED_NOTE);
       return null;
     }
     const { config, fromDefault } = push && first ? await this.baseConfig(pr, target) : { config: null, fromDefault: false };
