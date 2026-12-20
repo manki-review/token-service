@@ -58,6 +58,8 @@ export interface Entry extends NewEntry {
   created_at: string;
   status: EntryStatus;
   retired_at: string | null;
+  /** The `merged_at` of the newest merge the entry was checked against, null before the first check. */
+  checked_merge_at: string | null;
 }
 
 /** The lines an entry cites, with their hash. */
@@ -107,6 +109,7 @@ interface EntryRow extends Record<string, SqlStorageValue> {
   created_at: number;
   status: EntryStatus;
   retired_at: number | null;
+  checked_merge_at: number | null;
 }
 
 const iso = (time: number | null) => time === null ? null : new Date(time).toISOString();
@@ -118,6 +121,7 @@ function toEntry(row: EntryRow): Entry {
     last_hit: iso(row.last_hit),
     created_at: new Date(row.created_at).toISOString(),
     retired_at: iso(row.retired_at),
+    checked_merge_at: iso(row.checked_merge_at),
   };
 }
 
@@ -125,6 +129,11 @@ function toEntry(row: EntryRow): Entry {
 const MAX_SOURCES = 20;
 /** The time an entry was last used, or written when it never was. */
 const LAST_USE = 'COALESCE(last_hit, created_at)';
+/** The fields that say where an entry points. */
+const PLACE = ['file', 'start_line', 'end_line', 'hash'] as const;
+
+/** Whether `row` was checked against a newer merge than the one at `mergedAt`. */
+const checkedLater = (row: EntryRow, mergedAt: number | null) => mergedAt !== null && row.checked_merge_at !== null && row.checked_merge_at > mergedAt;
 
 /**
  * Holds the review memory of one repository, named by its repository id: the memory entries and the fix-rate rows.
@@ -158,6 +167,8 @@ export class RepoMemory extends DurableObject<Env> {
       status TEXT NOT NULL,
       retired_at INTEGER
     )`);
+    const columns = this.sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('entries')`).toArray();
+    if (!columns.some((column) => column.name === 'checked_merge_at')) this.sql.exec('ALTER TABLE entries ADD COLUMN checked_merge_at INTEGER');
     // One row per merged PR, so a run that records its PR again replaces the row instead of adding a second.
     this.sql.exec('CREATE TABLE IF NOT EXISTS fix_rate (pr INTEGER PRIMARY KEY, row TEXT NOT NULL, recorded_at INTEGER NOT NULL)');
     // `day` counts whole days since the epoch.
@@ -224,8 +235,10 @@ export class RepoMemory extends DurableObject<Env> {
   /**
    * Moves active entry `id` to `file`, with new `lines` when it cites lines. The id, scope, score, hits and sources stay.
    * An entry with cited lines needs new ones, and one without gets none. `scope`, when given, must be the entry's own.
+   * `mergedAt`, when given, is the time of the merge the place was read at. It is stored with the place, and an entry
+   * checked against a newer merge is returned unchanged.
    */
-  move(id: number, file: string, lines: CitedLines | null, scope: EntryScope | null): Entry | MoveRefusal {
+  move(id: number, file: string, lines: CitedLines | null, scope: EntryScope | null, mergedAt: number | null): Entry | MoveRefusal {
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
       const row = this.find(id);
@@ -234,11 +247,12 @@ export class RepoMemory extends DurableObject<Env> {
       if (scope !== null && scope !== row.scope) return 'scope';
       if (row.file === null) return 'no_file';
       if ((row.hash !== null) !== (lines !== null)) return 'lines';
+      if (checkedLater(row, mergedAt)) return toEntry(row);
       const moved = this.sql.exec<EntryRow>(
-        'UPDATE entries SET file = ?, start_line = ?, end_line = ?, hash = ? WHERE id = ? RETURNING *',
-        file, lines?.start_line ?? null, lines?.end_line ?? null, lines?.hash ?? null, id,
+        'UPDATE entries SET file = ?, start_line = ?, end_line = ?, hash = ?, checked_merge_at = COALESCE(?, checked_merge_at) WHERE id = ? RETURNING *',
+        file, lines?.start_line ?? null, lines?.end_line ?? null, lines?.hash ?? null, mergedAt, id,
       ).one();
-      this.count('moved', row.kind, 1, now);
+      if (PLACE.some((field) => moved[field] !== row[field])) this.count('moved', row.kind, 1, now);
       return toEntry(moved);
     });
   }
@@ -255,13 +269,19 @@ export class RepoMemory extends DurableObject<Env> {
     });
   }
 
-  /** Removes entry `id`. False when there is no such entry. */
-  remove(id: number): boolean {
+  /**
+   * Removes entry `id`. False when there is no such entry. `mergedAt`, when given, is the time of the merge that lost
+   * the entry's place. An entry checked against a newer merge stays and is returned.
+   */
+  remove(id: number, mergedAt: number | null): Entry | boolean {
     const now = Date.now();
     return this.ctx.storage.transactionSync(() => {
-      const removed = this.sql.exec<{ kind: EntryKind }>('DELETE FROM entries WHERE id = ? RETURNING kind', id).toArray()[0];
-      if (removed) this.count('removed', removed.kind, 1, now);
-      return removed !== undefined;
+      const row = this.find(id);
+      if (!row) return false;
+      if (checkedLater(row, mergedAt)) return toEntry(row);
+      this.sql.exec('DELETE FROM entries WHERE id = ?', id);
+      this.count('removed', row.kind, 1, now);
+      return true;
     });
   }
 

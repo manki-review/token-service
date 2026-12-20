@@ -28,6 +28,7 @@ const DEFAULT_STATS_DAYS = 7;
 const MAX_STATS_DAYS = 90;
 /** The hex hash of cited lines. The Action picks the algorithm. */
 const HASH = /^[0-9a-f]{8,128}$/;
+const UTC_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
 
 const encoder = new TextEncoder();
 const bad = (error: string, status = 400) => Response.json({ error }, { status });
@@ -66,6 +67,13 @@ function parseLines(value: Record<string, unknown>, prefix: string): CitedLines 
   if (!isCount(start) || !isCount(end) || end < start) return `${prefix}start_line and ${prefix}end_line must be lines with start_line at most end_line`;
   if (typeof hash !== 'string' || !HASH.test(hash)) return `${prefix}hash must be a lower case hex hash`;
   return { start_line: start, end_line: end, hash };
+}
+
+/** Returns the merge time `value` in milliseconds, null when it is missing, or why it is refused. */
+function parseMergedAt(value: unknown): number | null | string {
+  if (absent(value)) return null;
+  const time = typeof value === 'string' && UTC_TIME.test(value) ? Date.parse(value) : NaN;
+  return Number.isNaN(time) ? 'merged_at must be an ISO 8601 time in UTC' : time;
 }
 
 /** Returns the entry a run writes, or why it is refused. A decision on a blocker is never stored. */
@@ -194,7 +202,9 @@ export async function handleMemory(request: Request, env: Env, operation: Memory
         const lines = parseLines(body, '');
         if (typeof lines === 'string') return bad(lines);
         if (!absent(scope) && !(ENTRY_SCOPES as readonly unknown[]).includes(scope)) return bad(`scope must be one of ${ENTRY_SCOPES.join(', ')}`);
-        const moved = await memory.move(id, file, lines, (scope as EntryScope | null | undefined) ?? null);
+        const mergedAt = parseMergedAt(body.merged_at);
+        if (typeof mergedAt === 'string') return bad(mergedAt);
+        const moved = await memory.move(id, file, lines, (scope as EntryScope | null | undefined) ?? null, mergedAt);
         switch (moved) {
           case 'missing': return missing(id);
           case 'retired': return bad(`entry ${id} is retired`, 409);
@@ -202,7 +212,8 @@ export async function handleMemory(request: Request, env: Env, operation: Memory
           case 'no_file': return bad(`entry ${id} cites no file to move`, 409);
           case 'lines': return bad(`entry ${id} needs start_line, end_line and hash exactly when it cites lines`, 409);
         }
-        changed({ id });
+        const kept = mergedAt !== null && Date.parse(moved.checked_merge_at!) !== mergedAt;
+        changed({ id, ...(kept && { kept }) });
         return Response.json({ entry: moved });
       }
       case 'retire': {
@@ -216,7 +227,14 @@ export async function handleMemory(request: Request, env: Env, operation: Memory
       case 'remove': {
         const { id } = body;
         if (!isCount(id)) return bad('id must be a positive integer');
-        if (!(await memory.remove(id))) return missing(id);
+        const mergedAt = parseMergedAt(body.merged_at);
+        if (typeof mergedAt === 'string') return bad(mergedAt);
+        const removed = await memory.remove(id, mergedAt);
+        if (removed === false) return missing(id);
+        if (removed !== true) {
+          changed({ id, kept: true });
+          return Response.json({ entry: removed });
+        }
         changed({ id });
         return Response.json({ id });
       }

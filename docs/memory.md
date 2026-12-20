@@ -29,6 +29,7 @@ An entry is a `decision`, which can hide the same finding on the same unchanged 
 | `hits`, `last_hit` | How often the entry was used, and when it was last used or merged, `0` and `null` at first |
 | `created_at` | When it was written |
 | `status`, `retired_at` | `active`, or `retired` with the time it was retired |
+| `checked_merge_at` | The merge time of the newest merge the entry was checked against, `null` before the first check |
 
 Times are ISO 8601 strings.
 
@@ -41,13 +42,22 @@ Times are ISO 8601 strings.
 
 **`POST /memory/merge`** with `{ id, source, text? }` merges the same memory into active entry `id`: the score rises by 1, `source` is added (moved to the end when it is there already, at most 20 kept), and `text`, when given, replaces the sentence. `last_hit` is set, so the merge renews the entry for the expiry and the caps like a use. Scope and cited lines never change. Returns `{ entry }`, `404` for no such entry and `409` for a retired one. Logs `memory_merge`.
 
-**`POST /memory/move`** with `{ id, file, start_line?, end_line?, hash?, scope? }` moves active entry `id` to a renamed file. An entry that cites lines needs the new `start_line`, `end_line` and `hash`, and one that cites none takes none. The id, scope, score, hits and sources stay. Returns `{ entry }`, `404` for no such entry, and `409` for a retired entry, an entry without a file, lines that do not match the entry's, or a `scope` other than the entry's own. Logs `memory_move`.
+**`POST /memory/move`** with `{ id, file, start_line?, end_line?, hash?, scope?, merged_at? }` sets where active entry `id` points, also in a renamed file. An entry that cites lines needs the new `start_line`, `end_line` and `hash`, and one that cites none takes none. The id, scope, score, hits and sources stay. Returns `{ entry }`, `404` for no such entry, and `409` for a retired entry, an entry without a file, lines that do not match the entry's, or a `scope` other than the entry's own. Logs `memory_move`. See [Merge order](#merge-order) for `merged_at`.
 
 **`POST /memory/retire`** with `{ id }` retires entry `id` and returns `{ entry }`. An entry retired already keeps its time. `404` for no such entry. Logs `memory_retire`.
 
-**`POST /memory/remove`** with `{ id }` removes entry `id` and returns `{ id }`, or `404`. Logs `memory_remove`.
+**`POST /memory/remove`** with `{ id, merged_at? }` removes entry `id` and returns `{ id }`, or `404`. Logs `memory_remove`. See [Merge order](#merge-order) for `merged_at`.
 
 **`POST /memory/use`** with `{ changes }` applies 1 to 100 changes of `{ id, hit?, score? }` in one write. `hit: true` adds a hit and sets `last_hit`, and `score` (`1`, `-1` or `0`) moves the score. A change must do at least one of them. An entry whose score falls to 0 is removed. Returns `{ updated, removed, missing }`, the ids of each. Logs `memory_use`.
+
+### Merge order
+
+The job of an older merge can run after the job of a newer one, as a rerun or when two jobs overlap. A run that checks entries at a merge therefore sends the pull request's `merged_at`, an ISO 8601 time in UTC, with `/memory/move` and `/memory/remove`. The store compares it with the entry's `checked_merge_at` in the same write:
+
+- When `checked_merge_at` is later than `merged_at`, a newer merge has checked the entry already. It stays as it is, the reply is `200` with `{ entry }` as stored, also for a removal, and the log line carries `kept: true`.
+- Otherwise the change applies, and a move stores `merged_at` as the new `checked_merge_at`. The same merge can therefore run again.
+
+A run that finds an entry still in place sends a move to that same place, so the store knows the merge checked it. Such a move does not count as `moved` in the statistics. Without `merged_at`, a change always applies and leaves `checked_merge_at` alone.
 
 ## Daily clean-up
 

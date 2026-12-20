@@ -1,7 +1,7 @@
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { INSTALLATION_CACHE_MS } from '../src/github';
-import { ENTRY_CAPS, type NewEntry } from '../src/repo-memory';
+import { ENTRY_CAPS, type NewEntry, RepoMemory } from '../src/repo-memory';
 import {
   apiRequests,
   dispatchedEnv,
@@ -63,6 +63,7 @@ describe('/memory entries', () => {
     const written = await write(DECISION);
     expect(written).toEqual({
       ...DECISION, id: 1, pattern: null, score: 2, hits: 0, last_hit: null, created_at: new Date(Date.now()).toISOString(), status: 'active', retired_at: null,
+      checked_merge_at: null,
     });
     expect(await write({ ...FACT, words: undefined })).toMatchObject({ id: 2, words: '', file: null, start_line: null, severity: null, category: null });
     expect((await call('read')).body.entries.map((entry: { id: number }) => entry.id)).toEqual([1, 2]);
@@ -152,6 +153,61 @@ describe('/memory entries', () => {
     expect(await call('move', { id: lines.id })).toEqual({ status: 400, body: { error: 'file must be a path of at most 500 characters' } });
     await call('retire', { id: file.id });
     expect(await call('move', { id: file.id, file: 'src/b.ts' })).toEqual({ status: 409, body: { error: `entry ${file.id} is retired` } });
+  });
+
+  describe('checked at merges', () => {
+    const [OLDER, NEWER] = ['2026-11-01T10:00:00.000Z', '2026-11-01T11:00:00.000Z'];
+    const place = (start: number, file = DECISION.file) => ({ file, start_line: start, end_line: start + 4, hash: DECISION.hash });
+    const entries = async () => (await call('read')).body.entries;
+
+    it.each([
+      ['moved', place(60)],
+      ['moved to a renamed file', place(60, 'src/renamed.ts')],
+      ['left in place', place(10)],
+    ])('keeps an entry a newer merge %s when the job of an older merge moves or removes it', async (_case, checked) => {
+      const { id } = await write(DECISION);
+      const { body: { entry } } = await call('move', { id, ...checked, merged_at: NEWER });
+      expect(entry).toMatchObject({ ...checked, checked_merge_at: NEWER });
+
+      expect(await call('move', { id, ...place(40), merged_at: OLDER })).toEqual({ status: 200, body: { entry } });
+      expect(await call('remove', { id, merged_at: OLDER })).toEqual({ status: 200, body: { entry } });
+      expect(await entries()).toEqual([entry]);
+      expect(logged(log, 'memory_move')).toMatchObject([{ id }, { id, kept: true }]);
+      expect(logged(log, 'memory_remove')).toMatchObject([{ id, kept: true }]);
+      const { activity } = (await call('stats')).body;
+      expect(activity.moved).toEqual(checked.start_line === DECISION.start_line ? undefined : { decision: 1 });
+      expect(activity.removed).toBeUndefined();
+    });
+
+    it('applies merges in order and a rerun of the newest one, and a change without a merge time', async () => {
+      const { id } = await write(DECISION);
+      await call('move', { id, ...place(40), merged_at: OLDER });
+      await call('move', { id, ...place(60), merged_at: NEWER });
+      expect((await call('move', { id, ...place(61), merged_at: NEWER })).body.entry).toMatchObject({ ...place(61), checked_merge_at: NEWER });
+      expect((await call('move', { id, ...place(70) })).body.entry).toMatchObject({ ...place(70), checked_merge_at: NEWER });
+      expect(await call('remove', { id, merged_at: NEWER })).toEqual({ status: 200, body: { id } });
+      expect(await entries()).toEqual([]);
+    });
+
+    it('adds the merge time to a store from before it, whose entries any merge can still move or remove', async () => {
+      const { id } = await write(DECISION);
+      const other = await write(DECISION);
+      await runInDurableObject(memory(), async (_instance, state) => {
+        state.storage.sql.exec('ALTER TABLE entries DROP COLUMN checked_merge_at');
+        // A new instance on the old schema, as after a deploy.
+        const upgraded = new RepoMemory(state, RUNTIME_ENV);
+        expect(upgraded.entries(null, 'active')).toMatchObject([{ id, checked_merge_at: null }, { id: other.id, checked_merge_at: null }]);
+      });
+      expect((await call('move', { id, ...place(40), merged_at: OLDER })).body.entry).toMatchObject({ ...place(40), checked_merge_at: OLDER });
+      expect((await call('remove', { id: other.id, merged_at: OLDER })).body).toEqual({ id: other.id });
+    });
+
+    it.each(['yesterday', '2026-11-01', '2026-11-01T25:00:00Z', 1_793_527_200_000])('refuses the merge time %s', async (merged_at) => {
+      const { id } = await write(DECISION);
+      const refused = { status: 400, body: { error: 'merged_at must be an ISO 8601 time in UTC' } };
+      expect(await call('move', { id, ...place(40), merged_at })).toEqual(refused);
+      expect(await call('remove', { id, merged_at })).toEqual(refused);
+    });
   });
 
   it('retires and removes one entry at a time', async () => {
