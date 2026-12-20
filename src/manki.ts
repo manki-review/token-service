@@ -289,11 +289,11 @@ export function renderSettingsBlock(head: string, status: string, boxes: readonl
   return ['---', `Not reviewed yet · head \`${head.slice(0, 7)}\` · ${status}`, ...boxes.map(boxLine), SETTINGS_MARKER].join('\n');
 }
 
-/** Returns `body` with each box a draft has that its settings block lacks added to the block, unticked. */
-export function withDraftBoxes(body: string): string {
+/** Returns `body` with each of `boxes` that its settings block lacks added to the block, unticked. */
+export function withBoxes(body: string, boxes: readonly WrittenBox[]): string {
   const block = SETTINGS_BLOCK.exec(body);
   if (!block) return body;
-  const missing = (['draft', 'auto'] as const).map(boxLine).filter((line) => !block[2].includes(line.slice(line.indexOf('<!--'))));
+  const missing = boxes.map(boxLine).filter((line) => !block[2].includes(line.slice(line.indexOf('<!--'))));
   const at = body.lastIndexOf(SETTINGS_MARKER);
   return body.slice(0, at) + missing.map((line) => `${line}\n`).join('') + body.slice(at);
 }
@@ -367,14 +367,22 @@ const MESSAGE_BOX_ANCHOR = '<!-- manki-issue-box -->';
 
 /**
  * The boxes Manki puts into a message other than the settings block, as its `MessageBox`, and the Worker's `allow` box
- * in its reply to a refused command, whose id is the user id of the account it allows.
+ * in its reply to a refused command and its notice on a PR from a fork, whose id is the user id of the account it allows.
  */
 export type MessageBox = 'again' | 'check' | 'forget' | 'dismiss' | 'allow';
 
 const MESSAGE_BOXES: readonly string[] = ['again', 'check', 'forget', 'dismiss', 'allow'] satisfies MessageBox[];
 
-/** Marks the Worker's reply to a refused command, the only comment whose allow box counts. */
+/** Marks the Worker's reply to a refused command. */
 export const REFUSAL_MARKER = '<!-- manki-refusal -->';
+
+/** Marks the Worker's notice on a PR from a fork, so a PR that holds one gets no second. */
+export const FORK_NOTICE_MARKER = '<!-- manki-fork-notice -->';
+
+/** Whether the Worker offers an allow box in the comment `body`. An allow box in any other message does not count. */
+export function offersAllowBox(body: string): boolean {
+  return body.includes(REFUSAL_MARKER) || body.includes(FORK_NOTICE_MARKER);
+}
 
 /** The label of an allow box, which names the login it allows. */
 const ALLOW_LABEL = /^Allow @([A-Za-z\d](?:[A-Za-z\d-]{0,38})) to use Manki in this repository$/;
@@ -388,7 +396,7 @@ export function allowBox(id: number, login: string): string {
 export interface MessageTick {
   box: MessageBox;
   id?: string;
-  /** For an allow box, the login its label names, which must be the one refused under its id. */
+  /** For an allow box, the login its label names, which must be the one the Worker offered under its id. */
   login?: string;
 }
 

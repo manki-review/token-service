@@ -10,9 +10,9 @@ import {
   MANKI_COMMENT_MARKER,
   MANKI_LOGINS,
   type MessageTick,
+  offersAllowBox,
   parseAccessCommand,
   parseCommandType,
-  REFUSAL_MARKER,
   type ReviewMode,
   SETTINGS_MARKER,
   tickedIssueBoxes,
@@ -49,8 +49,8 @@ export type Lane = 'state' | 'chat' | 'help' | 'settings';
  * - `help`: answered by the Worker, with no run
  * - `settings`: applied by the Worker, with no run
  * - `bot_push`: a bot's push, which Manki does not review. The Worker reads the skip rules for it, with no run
- * - `fork_notice`: a PR from a fork that was opened or marked ready. The Worker tells it once that it gets no automatic
- *   review, with no run
+ * - `fork_notice`: a push to a PR from a fork by someone without write access, also the one it was opened with. The
+ *   Worker tells the PR that it gets no automatic review, with no run
  * - `draft_notice`: a push to a draft the coordinator dropped. The Worker tells the PR that drafts are not reviewed
  *   automatically, with no run
  * - `access`: a command or a box tick that changes or lists the repository's allow list, applied by the Worker, with no run
@@ -97,16 +97,22 @@ export interface Work {
    */
   repliesTo?: number;
   /**
-   * Whether someone with write access caused the work: a push to a branch of the repository, a thread resolved on a
+   * Whether someone with write access caused the work: a push to a branch of the repository, a push to a PR from a fork
+   * once the lookup or the PR's Review every push box settles it, a thread resolved on a
    * same-repository PR, a dismissed review, or a comment or review by an `OWNER`. For a `MEMBER` or `COLLABORATOR` it
    * is what the payload claims until `checkWriter` is settled.
    */
   writer: boolean;
   /**
    * Whether the sender's write access must be looked up before `writer` holds. Set for a comment or review its sender
-   * wrote, unless the author's `author_association` settles it, and for a thread change on a PR from a fork.
+   * wrote, unless the author's `author_association` settles it, and for a push or a thread change on a PR from a fork.
    */
   checkWriter?: boolean;
+  /**
+   * Set for a push to a PR from a fork. Says whether the PR is told that it gets no review when the sender turns out to
+   * have no write access, which a draft is not.
+   */
+  forkPush?: { told: boolean };
   /** For a review, what the settings boxes asked of it. */
   modes?: ReviewMode[];
   /** For a settings edit, the boxes it ticked or unticked. */
@@ -118,8 +124,8 @@ export interface Work {
    * put back when the editor lacks write access.
    */
   ticks?: MessageTick[];
-  /** For allow ticks, whether they are in the Worker's refusal reply, the only place an allow box counts. */
-  inRefusal?: boolean;
+  /** For allow ticks, whether they are in a comment in which the Worker offers the box (`offersAllowBox`). */
+  offered?: boolean;
   /** For a settings edit, when the comment was edited, so a late delivery cannot undo a newer edit. */
   editedAt?: number;
   /**
@@ -253,8 +259,8 @@ function isOwnCommand(payload: WebhookPayload): boolean {
 function work(lane: Lane, kind: WorkKind, payload: WebhookPayload, event: string, objectId: number | null = null): Work {
   const resolution = event === 'pull_request_review_thread';
   // Only a writer or the PR's author can resolve a thread. On a fork PR the author may lack write access, so the sender
-  // is looked up there. A push to a branch of the repository and dismissing a review take write access, and the notice
-  // of a fork PR sets `writer` itself.
+  // is looked up there. A push to a branch of the repository and dismissing a review take write access, and
+  // `routeForkPullRequest` sets `writer` itself.
   const unproven = resolution && isForkHead(payload);
   const byEvent = event === 'pull_request' || resolution || (event === 'pull_request_review' && payload.action === 'dismissed');
   return {
@@ -339,15 +345,20 @@ function routePullRequest(target: Target, payload: WebhookPayload): Route {
 }
 
 /**
- * Routes a `pull_request` event of a PR from a fork, which starts no review. A person's PR that is opened or marked
- * ready, and is no draft, queues the notice that says so. Anyone can open one, so it counts as work by someone
- * without write access.
+ * Routes a `pull_request` event of a PR from a fork. Anyone can push to their fork, so the review counts only once the
+ * lookup shows that the account behind the commit has write access. That is the sender of a push, and the PR's author
+ * when the PR is opened or marked ready, whoever marked it. `PrCoordinator.receive` decides on everyone else's.
  */
 function routeForkPullRequest(target: Target, payload: WebhookPayload): Route {
   const { action, pull_request: pr } = payload;
-  const told = (action === 'opened' || action === 'ready_for_review') && pr?.draft === false && !isBot(pr.user);
-  if (!told) return ignore('head is on a fork');
-  return { type: 'work', target, work: { ...work('help', 'fork_notice', payload, 'pull_request'), trusted: false, writer: false } };
+  const pushed = action === 'synchronize';
+  if (isBot(pr?.user) || (!pushed && action !== 'opened' && action !== 'ready_for_review')) return ignore('head is on a fork');
+  const { senderId: _sender, ...review } = work('state', 'review', payload, 'pull_request');
+  const { login = '', id } = (pushed ? payload.sender : pr?.user) ?? {};
+  return { type: 'work', target, work: {
+    ...review, sender: login, ...(Number.isSafeInteger(id) && { senderId: id }),
+    trusted: false, writer: false, checkWriter: true, forkPush: { told: pr?.draft === false },
+  } };
 }
 
 function routeReview(target: Target, payload: WebhookPayload): Route {
@@ -389,12 +400,12 @@ function boxTick(
   if (before === undefined) return null;
   const ticks = tickedMessageBoxes(before, body);
   if (ticks.length === 0 && (kind === 'comment' || tickedIssueBoxes(before, body).length === 0)) return null;
-  // The Worker applies an allow tick itself, and the editor needs the maintain role, which it checks then. Only a box in
-  // the Worker's refusal reply counts, so a tick anywhere else is put back.
+  // The Worker applies an allow tick itself, and the editor needs the maintain role, which it checks then. Only a box
+  // the Worker offered counts, so a tick anywhere else is put back.
   const allows = ticks.filter(({ box }) => box === 'allow');
   if (allows.length > 0) {
-    const inRefusal = kind === 'comment' && body.includes(REFUSAL_MARKER);
-    return { ...work('help', 'access', payload, event, objectId), acknowledge: false, writer: false, checkWriter: true, ticks: allows, inRefusal };
+    const offered = kind === 'comment' && offersAllowBox(body);
+    return { ...work('help', 'access', payload, event, objectId), acknowledge: false, writer: false, checkWriter: true, ticks: allows, offered };
   }
   const again = ticks.some(({ box }) => box === 'again');
   const lane: Lane = kind === 'comment' && ticks.every(({ box }) => box === 'forget') ? 'chat' : 'state';
@@ -448,8 +459,9 @@ function routeIssueComment(target: Target, payload: WebhookPayload): Route {
   // comment takes write access, which is checked for the editor.
   if (action === 'edited' && MANKI_LOGINS.includes(comment?.user?.login ?? '')) {
     if (!onPullRequest) return ignore('edit of Manki\'s comment on an issue');
-    if (!body.includes(SETTINGS_MARKER)) {
-      const tick = boxTick(payload, 'issue_comment', objectId, body, 'comment');
+    const tick = boxTick(payload, 'issue_comment', objectId, body, 'comment');
+    // The notice on a PR from a fork holds an allow box above its settings block.
+    if (!body.includes(SETTINGS_MARKER) || tick?.kind === 'access') {
       return tick ? { type: 'work', target, work: tick } : ignore('no box ticked');
     }
     const before = payload.changes?.body?.from;

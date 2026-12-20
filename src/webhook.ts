@@ -41,9 +41,9 @@ async function lookupToken(env: Env, target: Target): Promise<string> {
 /**
  * Whether `login` has write access to the target's repository, reused for `WRITER_CACHE_MS` per installation,
  * repository and login within one isolate. Any failure reads as no write access and is not reused, so the
- * coordinator looks the sender up again before it starts the work.
+ * coordinator looks the sender up again before it starts the work. With `strict` it throws instead.
  */
-async function isWriter(env: Env, target: Target, login: string): Promise<boolean> {
+async function isWriter(env: Env, target: Target, login: string, strict: boolean): Promise<boolean> {
   const key = `${target.installationId}:${target.repositoryId}:${login.toLowerCase()}`;
   const cached = writers.get(key);
   if (cached && cached.until > Date.now()) return cached.writer;
@@ -54,18 +54,21 @@ async function isWriter(env: Env, target: Target, login: string): Promise<boolea
     return writer;
   } catch (error) {
     log('webhook_writer_check_failed', { repository_id: target.repositoryId, sender: login, error: String(error) });
+    if (strict) throw error;
     return false;
   }
 }
 
 /**
  * Whether the sender of `work` is on the allow list of the target's repository. A no is reused for `WRITER_CACHE_MS`
- * within one isolate, and a yes or a failed read never is. So a cached no can delay an allow but never a removal.
+ * within one isolate, and a yes or a failed read never is. So a cached no can delay an allow but never a removal. With
+ * `strict` no cached no counts, and a failed read throws.
  */
-async function isAllowed(env: Env, target: Target, work: Work): Promise<boolean> {
+async function isAllowed(env: Env, target: Target, work: Work, strict: boolean): Promise<boolean> {
   const key = `${target.repositoryId}:${work.senderId}`;
-  if ((notAllowed.get(key) ?? 0) > Date.now()) return false;
+  if (!strict && (notAllowed.get(key) ?? 0) > Date.now()) return false;
   const allowed = await isAllowedSender(env, target.repositoryId, work.sender, work.senderId);
+  if (strict && allowed === null) throw new Error('reading the allow list failed');
   if (allowed === false && work.senderId !== undefined) {
     if (notAllowed.size >= MAX_CACHED_WRITERS) notAllowed.clear();
     notAllowed.set(key, Date.now() + WRITER_CACHE_MS);
@@ -107,11 +110,13 @@ async function editedWork(env: Env, target: Target, work: Work, receivedAt: numb
 
 /**
  * Settles `writer` with a lookup when the payload cannot. An account on the allow list counts as a writer. A writer is a
- * repository user, so the work is trusted too.
+ * repository user, so the work is trusted too. Nothing looks up a push to a PR from a fork again, so its lookup is
+ * strict: it throws when it fails, and the delivery can be delivered again.
  */
 async function checkedWork(env: Env, target: Target, work: Work): Promise<Work> {
   if (!work.checkWriter) return work;
-  const writer = work.sender !== '' && (await isWriter(env, target, work.sender) || await isAllowed(env, target, work));
+  const strict = work.forkPush !== undefined;
+  const writer = work.sender !== '' && (await isWriter(env, target, work.sender, strict) || await isAllowed(env, target, work, strict));
   return { ...work, writer, trusted: work.trusted || writer, checkWriter: false };
 }
 
@@ -186,15 +191,21 @@ export async function handleWebhook(request: Request, env: Env): Promise<Respons
     ? { type: 'ignore', reason: `account ${routed.target.ownerId} is not in WEBHOOK_ACCOUNTS` }
     : routed;
   if (route.type === 'work') {
+    const { target } = route;
     let edited: Work | null;
     try {
-      edited = await editedWork(env, route.target, route.work, receivedAt);
+      edited = await editedWork(env, target, route.work, receivedAt);
     } catch (error) {
       // The tick would be lost, so the delivery fails and can be delivered again, as for a coordinator failure.
-      log('webhook_editor_lookup_failed', { delivery, repository_id: route.target.repositoryId, error: String(error) });
+      log('webhook_editor_lookup_failed', { delivery, repository_id: target.repositoryId, error: String(error) });
       return Response.json({ error: 'Could not read the review\'s editor' }, { status: 500 });
     }
-    route = edited ? { ...route, work: await checkedWork(env, route.target, edited) } : { type: 'ignore', reason: 'the review\'s editor is unknown or a bot' };
+    try {
+      route = edited ? { ...route, work: await checkedWork(env, target, edited) } : { type: 'ignore', reason: 'the review\'s editor is unknown or a bot' };
+    } catch (error) {
+      log('webhook_push_lookup_failed', { delivery, repository_id: target.repositoryId, error: String(error) });
+      return Response.json({ error: 'Could not look up who pushed' }, { status: 500 });
+    }
   }
   // One installation may store only so many deliveries from people without write access an hour, so a flood from it
   // cannot use up the quota either, and outsiders only use up their own share. A close or a run's end is never capped.
