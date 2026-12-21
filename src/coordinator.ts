@@ -7,7 +7,7 @@ import {
 import { log } from './log';
 import {
   type AccessCommand, allowBox, REFUSAL_MARKER, FORK_NOTICE_MARKER, autoReviewIsOn, type BaseConfig, BOT_LOGIN, boxLabels, type BoxChange, cancelledProgress, HELP_REPLY, isMankiGraphqlLogin, isRunningProgress, MANKI_COMMENT_MARKER,
-  MANKI_LOGINS, matchSkipRule, type MessageTick, parseConfig, renderSettingsBlock, REVIEW_MODES, type ReviewMode, reviewsDrafts, setBoxes, settleMessageBoxes,
+  MANKI_LOGINS, matchSkipRule, type MessageSettlement, type MessageTick, parseConfig, renderSettingsBlock, REVIEW_MODES, type ReviewMode, reviewsDrafts, setBoxes, settleMessageBoxes,
   type SettingsBox, settingsHead, skipRulesOf, withBoxes, withSettingsStatus,
 } from './manki';
 import { type OptIn, readOptIn, type Repository } from './opt-in';
@@ -1706,7 +1706,7 @@ export class PrCoordinator extends DurableObject<Env> {
   /**
    * Handles a tick of a review box. While a review runs, Deeper review replaces it with a deeper one on the current
    * commit, and Review again replaces it only when the PR's head moved since it started. On the same head Review again
-   * leaves it running and says so in the status line, and a box in another message of Manki's is put back. Without a
+   * leaves it running and says so in the progress comment or, before it appears, where the box was ticked. Without a
    * running review, or when its head is unknown, the box asks for one review as before.
    */
   private async reviewBox(item: WorkRow, mode: ReviewMode, at: number): Promise<string> {
@@ -1729,14 +1729,20 @@ export class PrCoordinator extends DurableObject<Env> {
         // The box may be ticked on another settings comment than the running review's, which then gets unticked too.
         const message = editOf(item).ticks !== undefined;
         const ticked = tickedId !== null && tickedId !== progress?.id && !message ? await this.readComment(token, repo, tickedId) : null;
+        const sha = head.slice(0, 7);
+        const url = `https://github.com/${target.owner}/${target.repo}/actions/runs/${running.run_id}`;
+        const status = progress ? `already reviewing \`${sha}\`` : `[review already queued or running](${url}) for \`${sha}\``;
         for (const comment of [progress, ticked]) {
           if (!comment) continue;
-          const body = withSettingsStatus(comment.body, `already reviewing \`${head.slice(0, 7)}\``, ['again'], head);
+          const body = withSettingsStatus(comment.body, status, ['again'], head);
           const edited = await this.api(token, `${repo}/issues/comments/${comment.id}`, { method: 'PATCH', body: { body } });
           if (!edited.ok) throw new Error(`showing the running review failed with ${edited.status}`);
         }
-        if (message) await this.settleTicks(item);
-        return `already reviewing ${head.slice(0, 7)}`;
+        if (message) {
+          const notice = progress ? null : `Manki reset this box because [a review of \`${sha}\`](${url}) was already queued or running.`;
+          await this.settleTicks(item, { notice });
+        }
+        return `already reviewing ${sha}`;
       }
     }
     const replaced = await this.cancelReview(item, at, mode === 'deeper' ? 'a deeper review' : 'a review of the new commits');
@@ -1781,7 +1787,7 @@ export class PrCoordinator extends DurableObject<Env> {
       );
     } else {
       this.sql.exec('UPDATE work SET modes = ? WHERE id = ?', modes, review.id);
-      if (review.event !== item.event || review.object_id !== item.object_id) await this.settleTicks(item, item.sender);
+      if (review.event !== item.event || review.object_id !== item.object_id) await this.settleTicks(item, { editor: item.sender });
     }
     return `${mode} review in work ${review.id}`;
   }
@@ -1864,7 +1870,7 @@ export class PrCoordinator extends DurableObject<Env> {
     }
   }
 
-  /** Returns the progress comment of the cancelled review, or null when Manki has none that is still running. */
+  /** Returns the progress comment of the dispatched review, or null when Manki has none that is still running. */
   private async runningProgress(token: string, ticked: number | null, running: WorkRow, target: Target): Promise<{ id: number; body: string } | null> {
     const repo = `/repos/${target.owner}/${target.repo}`;
     // Only a comment posted since the run started can be its own. An older one still in progress is from a run that died.
@@ -1918,14 +1924,12 @@ export class PrCoordinator extends DurableObject<Env> {
   }
 
   /**
-   * Settles the Review again box `item` ticked in another message of Manki's, since no run comes for that message: it
-   * names `editor` as who asked, as Manki does once the review starts, or without `editor` it is unticked. A failure is
-   * logged, since the review goes on either way.
+   * Settles Review again when no run will edit the ticked message. A failure is logged since the review goes on either way.
    */
-  private async settleTicks(item: WorkRow, editor?: string): Promise<void> {
+  private async settleTicks(item: WorkRow, settlement: MessageSettlement): Promise<void> {
     const again = (editOf(item).ticks ?? []).filter(({ box }) => box === 'again');
     if (again.length === 0) return;
-    await this.editTicked(item, (body) => settleMessageBoxes(body, again, editor)).catch((error: unknown) => {
+    await this.editTicked(item, (body) => settleMessageBoxes(body, again, settlement)).catch((error: unknown) => {
       log('coordinator_box_settle_failed', { ...this.logFields(), work_id: item.id, error: error instanceof Error ? error.message : String(error) });
     });
   }

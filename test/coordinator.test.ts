@@ -4031,6 +4031,12 @@ describe('PrCoordinator dispatch', () => {
       await pr.send('pull_request', pr.push(SHA_1));
       await runDurableObjectAlarm(pr.stub);
 
+      // Before progress appears, the settings comment that was ticked links to the dispatched run.
+      const ended = (status: string) => (ticked: string[] = []) => running(status)(ticked).replace('**Review in progress**', '**Review complete**\n<!-- manki-review-complete -->');
+      await edit([], ['again'], 'alice', new Date().toISOString(), ended('up to date'));
+      const link = `https://github.com/${OWNER}/${REPO}/actions/runs/9000`;
+      expect(github.issueComments.get(SETTINGS)).toBe(ended(`[review already queued or running](${link}) for \`1111111\``)());
+
       // On the head it is already reviewing, Review again leaves the review running and says so.
       await edit([], ['again'], 'alice', new Date().toISOString(), reviewing);
       expect(github.cancels).toEqual([]);
@@ -4038,7 +4044,6 @@ describe('PrCoordinator dispatch', () => {
       expect((await workRows(pr.stub)).at(-1)).toMatchObject({ kind: 'settings', status: 'done', note: 'already reviewing 1111111' });
       expect(await state()).toMatchObject({ active: [{ kind: 'review', run_id: 9000 }], queue: [] });
       // A box ticked on an ended review's comment is unticked there too, next to the running review's comment.
-      const ended = (status: string) => (ticked: string[] = []) => running(status)(ticked).replace('**Review in progress**', '**Review complete**\n<!-- manki-review-complete -->');
       github.issueComments.set(1400, reviewing());
       await edit([], ['again'], 'alice', new Date().toISOString(), ended('up to date'));
       expect(github.issueComments.get(SETTINGS)).toBe(ended('already reviewing `1111111`')());
@@ -4067,7 +4072,7 @@ describe('PrCoordinator dispatch', () => {
       expect(github.checkEdits.at(-1)).toEqual({ id: 71, body: { status: 'completed', conclusion: 'cancelled', output: { title: 'Review cancelled', summary: deeper } } });
       expect(await state()).toMatchObject({ active: [{ kind: 'review', run_id: 9002, modes: ['deeper'] }] });
       expect((await workRows(pr.stub)).filter((row) => row.kind === 'settings').map((row) => row.note).slice(-2))
-        .toEqual(['replacing work 1 requested, again review work 5', 'replacing work 5 requested, deeper review work 7']);
+        .toEqual(['replacing work 1 requested, again review work 6', 'replacing work 6 requested, deeper review work 8']);
     });
 
     it('shows a review asked for by a box as starting once its run is dispatched, on Manki\'s settings comment only', async () => {
@@ -4234,6 +4239,9 @@ describe('PrCoordinator dispatch', () => {
     const note = (box: string, label: string) => (ticked: string[] = []) => ['**Approval held:** comment `/manki review`.', '',
       '<!-- manki-issue-box -->', `- [${ticked.includes(box) ? 'x' : ' '}] ${label} <!-- manki-box:${box} -->`, '', '<!-- manki -->'].join('\n');
     const again = note('again', 'Review again');
+    const run = `https://github.com/${OWNER}/${REPO}/actions/runs/9000`;
+    const reset = (ticked: string[] = []) => again(ticked).replace('<!-- manki-box:again -->',
+      `<!-- manki-box:again -->\n  Manki reset this box because [a review of \`1111111\`](${run}) was already queued or running. <!-- manki-review-run -->`);
     const settled = (login: string) => again().replace('- [ ] Review again <!-- manki-box:again -->', `Review again requested by \`@${login}\``);
 
     it('asks for a review on a writer\'s tick of a box in another message of Manki\'s, and puts back anyone else\'s tick', async () => {
@@ -4298,10 +4306,14 @@ describe('PrCoordinator dispatch', () => {
       await runDurableObjectAlarm(pr.stub);
       expect(github.dispatches.map((dispatch) => dispatch.inputs)).toMatchObject([{ event: 'issue_comment', action: 'created', comment_id: String(COMMENT_ID) }]);
 
-      // The running review of the head answers the tick, so the box is put back for a later one.
+      // Once progress appears, a further tick updates its status line and clears the earlier notice.
       await edit([], ['again'], 'alice', new Date().toISOString(), again);
+      expect(github.issueComments.get(SETTINGS)).toBe(reset());
+      github.issueComments.set(1400, progress());
+      await edit([], ['again'], 'alice', new Date().toISOString(), reset);
       expect(github.cancels).toEqual([]);
       expect(github.issueComments.get(SETTINGS)).toBe(again());
+      expect(github.issueComments.get(1400)).toBe(progress([], 'already reviewing `1111111`'));
       expect((await workRows(pr.stub)).at(-1)).toMatchObject({ kind: 'settings', status: 'done', note: 'already reviewing 1111111' });
 
       // Once the head moved, the tick replaces the running review with one of that message, whose run settles the box.
@@ -4338,13 +4350,22 @@ describe('PrCoordinator dispatch', () => {
       expect(github.reviews.get(REVIEW_ID)).toBe(settled('alice'));
       advanceClock(MINUTE);
       await runDurableObjectAlarm(pr.stub);
+
+      // GitHub has the run but it has yet to post progress. Repeated ticks leave one link and a usable box.
+      for (const render of [again, reset]) {
+        await tick('pull_request_review', render(), render(['again']), 'alice');
+        expect(github.reviews.get(REVIEW_ID)).toBe(reset());
+      }
+      expect(github.cancels).toEqual([]);
+      expect(github.dispatches).toHaveLength(1);
+      expect(await state()).toMatchObject({ active: [{ kind: 'review', run_id: 9000 }], queue: [] });
       await pr.stub.runCompleted(key('d-command'), 9000, 'success');
 
       // With no review queued, the tick asks for a review of Manki's review, whose run settles the box.
-      await tick('pull_request_review', again(), again(['again']), 'alice');
+      await tick('pull_request_review', reset(), reset(['again']), 'alice');
       expect(github.dispatches.map((dispatch) => dispatch.inputs).at(-1)).toMatchObject({ event: 'pull_request_review', action: 'edited', review_id: String(REVIEW_ID) });
       expect(await state()).toMatchObject({ active: [{ kind: 'review', event: 'pull_request_review.edited', modes: ['again'] }] });
-      expect(github.reviews.get(REVIEW_ID)).toBe(again(['again']));
+      expect(github.reviews.get(REVIEW_ID)).toBe(reset(['again']));
       await pr.stub.runCompleted(key('d-review'), 9001, 'success');
 
       const dismiss = note('dismiss', 'Dismiss this finding');
@@ -4354,7 +4375,8 @@ describe('PrCoordinator dispatch', () => {
       expect(github.dispatches.map((dispatch) => dispatch.inputs).at(-1)).toMatchObject({ event: 'pull_request_review_comment', action: 'edited', comment_id: String(COMMENT_ID) });
       expect(github.reviewComments.get(COMMENT_ID)?.body).toBe(dismiss(['dismiss']));
       expect((await workRows(pr.stub)).map((row) => [row.kind, row.status])).toEqual([
-        ['settings', 'skipped'], ['review', 'done'], ['settings', 'done'], ['settings', 'done'], ['review', 'done'], ['thread', 'skipped'], ['thread', 'running'],
+        ['settings', 'skipped'], ['review', 'done'], ['settings', 'done'], ['settings', 'done'], ['settings', 'done'],
+        ['settings', 'done'], ['review', 'done'], ['thread', 'skipped'], ['thread', 'running'],
       ]);
     });
 

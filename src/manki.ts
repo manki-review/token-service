@@ -446,19 +446,27 @@ export function tickedMessageBoxes(before: string, after: string): MessageTick[]
   return [...ticks.values()];
 }
 
-/**
- * Returns `body` with the ticked line of each box in `ticks` unticked. With `editor`, the line is replaced by the one
- * Manki's `settleTickedBox` writes once the step started, "<label> requested by `@<editor>`". Every other line stays.
- */
-export function settleMessageBoxes(body: string, ticks: MessageTick[], editor?: string): string {
+/** A tick that joined another request names its editor. A duplicate keeps its box and can explain the reset below it. */
+export type MessageSettlement = { editor: string } | { notice: string | null };
+
+const REVIEW_RUN_MARKER = '<!-- manki-review-run -->';
+
+/** Settles only the ticked boxes in `ticks`. Without a settlement, just undo the ticks. */
+export function settleMessageBoxes(body: string, ticks: MessageTick[], settlement?: MessageSettlement): string {
   const lines = body.split('\n');
   const keys = new Set(ticks.map(tickKey));
-  for (const box of messageBoxes(lines)) {
+  // Work backwards so inserting or removing a notice never moves a box we have yet to edit.
+  for (const box of messageBoxes(lines).reverse()) {
     if (!box.ticked || !keys.has(tickKey(box))) continue;
     const text = lines[box.line];
-    lines[box.line] = editor === undefined
-      ? text.replace(ANCHORED_BOX_LINE, (_line, start: string, _tick: string, end: string) => `${start} ${end}`)
-      : `${box.label} requested by \`@${editor}\`${text.endsWith('\r') ? '\r' : ''}`;
+    const cr = text.endsWith('\r') ? '\r' : '';
+    lines[box.line] = settlement && 'editor' in settlement
+      ? `${box.label} requested by \`@${settlement.editor}\`${cr}`
+      : text.replace(ANCHORED_BOX_LINE, (_line, start: string, _tick: string, end: string) => `${start} ${end}`);
+    if (!settlement) continue;
+    const next = box.line + 1;
+    if (lines[next]?.trimEnd().endsWith(REVIEW_RUN_MARKER)) lines.splice(next, 1);
+    if ('notice' in settlement && settlement.notice) lines.splice(next, 0, `  ${settlement.notice} ${REVIEW_RUN_MARKER}${cr}`);
   }
   return lines.join('\n');
 }
