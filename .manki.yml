@@ -25,9 +25,9 @@ models:
 # Read from the base branch only, so a PR cannot weaken its own review.
 review:
   groups:
-    trivial: [claude-sonnet-5-5]
-    solo: [claude-sonnet-5-5]
-    full: [claude-sonnet-5-5, claude-opus-5-6]
+    trivial: [claude-sonnet-5-6]
+    solo: [claude-sonnet-5-6]
+    full: [claude-sonnet-5-6, claude-opus-5-6]
   classes:
     security:
       match: { paths_any: ["src/**", "wrangler.toml", ".github/workflows/**", "package.json", "package-lock.json"] }
