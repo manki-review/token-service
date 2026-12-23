@@ -126,7 +126,7 @@ A PR marked ready (`pull_request.ready_for_review`) queues a review like a push,
 
 ## Decisions without a run
 
-In a PR conversation or on an issue, `/manki remember` and `/manki forget` remain commands even if their arguments include the word "review". For example, `/manki remember we review migrations by hand` goes to the Action as a memory command.
+In a PR conversation or on an issue, `/manki remember` and `/manki forget` remain commands even if their arguments include the word "review". For example, `/manki remember we review migrations by hand` goes to the Action as a memory command. On a PR, also in a review thread, an access command in their words is text too, so `/manki remember only maintainers run /manki allow @bob` allows nobody. An access command written before them still counts.
 
 Some decisions need no model, so the coordinator makes them without a run:
 

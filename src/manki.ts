@@ -152,10 +152,16 @@ export type AccessCommand = { command: 'allow' | 'disallow'; login: string | nul
 // The Worker's own commands, which Manki does not know. A GitHub login holds letters, digits and single hyphens.
 const ACCESS_PATTERN = /(?:@manki-review|@manki|\/manki)\s+(allowed|allow|disallow)(?![\w-])(?:[ \t]+@?([a-z\d](?:[a-z\d-]{0,38}))(?![\w-]))?/;
 
-/** Returns the access command of `body`, or null when it holds none. A command quoted in inline code or a code block is text. */
+/**
+ * Returns the access command of `body`, or null when it holds none. A command quoted in inline code or a code block is
+ * text, and so is one in the words of an earlier `remember` or `forget`.
+ */
 export function parseAccessCommand(body: string): AccessCommand | null {
-  const match = withoutCode(body).toLowerCase().match(ACCESS_PATTERN);
+  const text = withoutCode(body).toLowerCase();
+  const match = text.match(ACCESS_PATTERN);
   if (!match) return null;
+  const first = text.match(BOT_PREFIX_PATTERN);
+  if (first && (first[1] === 'remember' || first[1] === 'forget') && first.index! < match.index!) return null;
   return match[1] === 'allowed' ? { command: 'allowed' } : { command: match[1] as 'allow' | 'disallow', login: match[2] ?? null };
 }
 
