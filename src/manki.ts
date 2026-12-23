@@ -134,9 +134,14 @@ export function isBotMentionNonReview(body: string): boolean {
   return hasBotMention(body) && !isReviewRequest(body);
 }
 
+/** Returns `body` with inline code and code blocks blanked out, since a command quoted in code is text. */
+function withoutCode(body: string): string {
+  return body.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, ' ');
+}
+
 /** Returns the type of the first command in `body`. A command quoted in inline code or a code block is text. */
 export function parseCommandType(body: string): CommandType {
-  const lower = body.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, ' ').toLowerCase();
+  const lower = withoutCode(body).toLowerCase();
   const match = lower.match(BOT_PREFIX_PATTERN);
   return match ? (match[1] as CommandType) : 'generic';
 }
@@ -149,7 +154,7 @@ const ACCESS_PATTERN = /(?:@manki-review|@manki|\/manki)\s+(allowed|allow|disall
 
 /** Returns the access command of `body`, or null when it holds none. A command quoted in inline code or a code block is text. */
 export function parseAccessCommand(body: string): AccessCommand | null {
-  const match = body.replace(/```[\s\S]*?(?:```|$)|`[^`\n]*`/g, ' ').toLowerCase().match(ACCESS_PATTERN);
+  const match = withoutCode(body).toLowerCase().match(ACCESS_PATTERN);
   if (!match) return null;
   return match[1] === 'allowed' ? { command: 'allowed' } : { command: match[1] as 'allow' | 'disallow', login: match[2] ?? null };
 }
